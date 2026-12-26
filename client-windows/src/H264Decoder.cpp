@@ -30,30 +30,59 @@ void H264Decoder::shutdown() {
     gotFirstKeyframe_ = false;
 }
 
-bool H264Decoder::initialize(IMFDXGIDeviceManager* dxgiManager, uint32_t width, uint32_t height, uint32_t fps) {
+bool H264Decoder::initialize(IMFDXGIDeviceManager* dxgiManager, uint32_t width, uint32_t height, uint32_t fps, LrdpCodec codec) {
     shutdown();
     width_ = width ? width : 1920;
     height_ = height ? height : 1080;
     codedWidth_ = width_;
     codedHeight_ = height_;
     fps_ = fps ? fps : 60;
+    codec_ = codec;
+    outputFormat_ = (codec == LRDP_CODEC_HEVC_10BIT) ? DXGI_FORMAT_P010 : DXGI_FORMAT_NV12;
 
     HRESULT hr = MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET);
     if (FAILED(hr)) {
-        fprintf(stderr, "[H264Decoder] MFStartup failed hr=0x%08lx\n", hr);
+        fprintf(stderr, "[VideoDecoder] MFStartup failed hr=0x%08lx\n", hr);
         return false;
     }
     mfStarted_ = true;
 
-    hr = CoCreateInstance(kCLSID_CMSH264DecoderMFT, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&mft_));
-    if (FAILED(hr) || !mft_) {
-        fprintf(stderr, "[H264Decoder] CoCreateInstance(CMSH264DecoderMFT) failed hr=0x%08lx\n", hr);
-        return false;
+    const bool isHevc = (codec == LRDP_CODEC_HEVC || codec == LRDP_CODEC_HEVC_10BIT);
+    if (isHevc) {
+        MFT_REGISTER_TYPE_INFO inInfo{ MFMediaType_Video, MFVideoFormat_HEVC };
+        IMFActivate** activates = nullptr;
+        UINT32 count = 0;
+        hr = MFTEnumEx(MFT_CATEGORY_VIDEO_DECODER,
+                       MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_ASYNCMFT | MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_LOCALMFT | MFT_ENUM_FLAG_SORTANDFILTER,
+                       &inInfo, nullptr, &activates, &count);
+        if (SUCCEEDED(hr) && count > 0 && activates) {
+            for (UINT32 i = 0; i < count; ++i) {
+                if (!mft_) {
+                    hr = activates[i]->ActivateObject(IID_PPV_ARGS(&mft_));
+                }
+                activates[i]->Release();
+            }
+            CoTaskMemFree(activates);
+        }
+        if (!mft_) {
+            fprintf(stderr, "[VideoDecoder] No HEVC MFT decoder found (hr=0x%08lx)\n", hr);
+            return false;
+        }
+    } else {
+        hr = CoCreateInstance(kCLSID_CMSH264DecoderMFT, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&mft_));
+        if (FAILED(hr) || !mft_) {
+            fprintf(stderr, "[VideoDecoder] CoCreateInstance(CMSH264DecoderMFT) failed hr=0x%08lx\n", hr);
+            return false;
+        }
     }
 
     // Enable low latency & D3D11 DXVA hardware acceleration (NVDEC on RTX 5080)
     ComPtr<IMFAttributes> attrs;
     if (SUCCEEDED(mft_->GetAttributes(&attrs)) && attrs) {
+        UINT32 isAsync = 0;
+        if (SUCCEEDED(attrs->GetUINT32(MF_TRANSFORM_ASYNC, &isAsync)) && isAsync) {
+            attrs->SetUINT32(MF_TRANSFORM_ASYNC_UNLOCK, TRUE);
+        }
         attrs->SetUINT32(MF_LOW_LATENCY, TRUE);
         UINT32 d3d11Aware = 0;
         if (dxgiManager && SUCCEEDED(attrs->GetUINT32(MF_SA_D3D11_AWARE, &d3d11Aware)) && d3d11Aware) {
@@ -61,7 +90,7 @@ bool H264Decoder::initialize(IMFDXGIDeviceManager* dxgiManager, uint32_t width, 
             if (SUCCEEDED(hr)) {
                 hwAccelerated_ = true;
             } else {
-                fprintf(stderr, "[H264Decoder] SET_D3D_MANAGER failed hr=0x%08lx (falling back to CPU)\n", hr);
+                fprintf(stderr, "[VideoDecoder] SET_D3D_MANAGER failed hr=0x%08lx (falling back to CPU)\n", hr);
             }
         }
     }
@@ -74,19 +103,19 @@ bool H264Decoder::initialize(IMFDXGIDeviceManager* dxgiManager, uint32_t width, 
         codecApi->SetValue(&CODECAPI_AVLowLatencyMode, &v);
     }
 
-    // Configure H.264 input media type
+    // Configure input media type (HEVC or H.264)
     ComPtr<IMFMediaType> inType;
     hr = MFCreateMediaType(&inType);
     if (FAILED(hr)) return false;
     inType->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
-    inType->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_H264);
+    inType->SetGUID(MF_MT_SUBTYPE, isHevc ? MFVideoFormat_HEVC : MFVideoFormat_H264);
     inType->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
     MFSetAttributeSize(inType.Get(), MF_MT_FRAME_SIZE, width_, height_);
     MFSetAttributeRatio(inType.Get(), MF_MT_FRAME_RATE, fps_, 1);
 
     hr = mft_->SetInputType(0, inType.Get(), 0);
     if (FAILED(hr)) {
-        fprintf(stderr, "[H264Decoder] SetInputType failed hr=0x%08lx\n", hr);
+        fprintf(stderr, "[VideoDecoder] SetInputType failed hr=0x%08lx\n", hr);
         return false;
     }
 
@@ -96,37 +125,50 @@ bool H264Decoder::initialize(IMFDXGIDeviceManager* dxgiManager, uint32_t width, 
 
     hr = mft_->ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
     if (FAILED(hr)) {
-        fprintf(stderr, "[H264Decoder] NOTIFY_BEGIN_STREAMING failed hr=0x%08lx\n", hr);
+        fprintf(stderr, "[VideoDecoder] NOTIFY_BEGIN_STREAMING failed hr=0x%08lx\n", hr);
         return false;
     }
     mft_->ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
 
-    printf("[H264Decoder] initialized %ux%u @ %ufps | D3D11 DXVA hardware=%s\n",
-           width_, height_, fps_, hwAccelerated_ ? "YES" : "NO");
+    const char* cname = (codec == LRDP_CODEC_HEVC_10BIT) ? "HEVC-10bit" : (codec == LRDP_CODEC_HEVC ? "HEVC-8bit" : "H.264");
+    printf("[VideoDecoder] initialized %s %ux%u @ %ufps | out=%s | D3D11 DXVA hardware=%s\n",
+           cname, width_, height_, fps_,
+           outputFormat_ == DXGI_FORMAT_P010 ? "P010" : "NV12",
+           hwAccelerated_ ? "YES" : "NO");
     return true;
 }
 
 bool H264Decoder::configureOutputType() {
-    for (DWORD idx = 0; ; ++idx) {
-        ComPtr<IMFMediaType> outType;
-        HRESULT hr = mft_->GetOutputAvailableType(0, idx, &outType);
-        if (hr == MF_E_NO_MORE_TYPES || FAILED(hr)) break;
+    auto tryFormat = [&](const GUID& wantedSub, DXGI_FORMAT dxgiFmt) -> bool {
+        for (DWORD idx = 0; ; ++idx) {
+            ComPtr<IMFMediaType> outType;
+            HRESULT hr = mft_->GetOutputAvailableType(0, idx, &outType);
+            if (hr == MF_E_NO_MORE_TYPES || FAILED(hr)) break;
 
-        GUID sub{};
-        if (SUCCEEDED(outType->GetGUID(MF_MT_SUBTYPE, &sub)) && sub == MFVideoFormat_NV12) {
-            hr = mft_->SetOutputType(0, outType.Get(), 0);
-            if (SUCCEEDED(hr)) {
-                updateGeometryFromMediaType(outType.Get());
-                MFT_OUTPUT_STREAM_INFO info{};
-                if (SUCCEEDED(mft_->GetOutputStreamInfo(0, &info))) {
-                    outputSampleSize_ = info.cbSize;
-                    outputProvidesSamples_ = ((info.dwFlags & (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES)) != 0);
+            GUID sub{};
+            if (SUCCEEDED(outType->GetGUID(MF_MT_SUBTYPE, &sub)) && sub == wantedSub) {
+                hr = mft_->SetOutputType(0, outType.Get(), 0);
+                if (SUCCEEDED(hr)) {
+                    outputFormat_ = dxgiFmt;
+                    updateGeometryFromMediaType(outType.Get());
+                    MFT_OUTPUT_STREAM_INFO info{};
+                    if (SUCCEEDED(mft_->GetOutputStreamInfo(0, &info))) {
+                        outputSampleSize_ = info.cbSize;
+                        outputProvidesSamples_ = ((info.dwFlags & (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES)) != 0);
+                    }
+                    return true;
                 }
-                return true;
             }
         }
+        return false;
+    };
+
+    if (codec_ == LRDP_CODEC_HEVC_10BIT) {
+        if (tryFormat(MFVideoFormat_P010, DXGI_FORMAT_P010)) return true;
     }
-    fprintf(stderr, "[H264Decoder] failed to select NV12 output type\n");
+    if (tryFormat(MFVideoFormat_NV12, DXGI_FORMAT_NV12)) return true;
+    if (tryFormat(MFVideoFormat_P010, DXGI_FORMAT_P010)) return true;
+    fprintf(stderr, "[VideoDecoder] failed to select P010/NV12 output type\n");
     return false;
 }
 
@@ -247,6 +289,7 @@ bool H264Decoder::drainOutputs(const std::function<void(const DecodedFrame&)>& o
                 df.cropX = cropX_;
                 df.cropY = cropY_;
                 df.codedHeight = codedHeight_;
+                df.format = outputFormat_;
 
                 ComPtr<IMFDXGIBuffer> dxgiBuf;
                 if (SUCCEEDED(buf.As(&dxgiBuf)) && dxgiBuf) {

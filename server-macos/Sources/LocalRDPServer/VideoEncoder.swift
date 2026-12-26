@@ -7,9 +7,25 @@ import ObjCBridge
 enum EncoderCodec: Int32 {
     case h264 = 1
     case hevc = 2
+    case hevc10 = 3
 
-    var name: String { self == .hevc ? "H.265/HEVC" : "H.264/AVC" }
-    var cmCodecType: CMVideoCodecType { self == .hevc ? kCMVideoCodecType_HEVC : kCMVideoCodecType_H264 }
+    var name: String {
+        switch self {
+        case .h264: return "H.264/AVC"
+        case .hevc: return "H.265/HEVC"
+        case .hevc10: return "H.265/HEVC 10-bit"
+        }
+    }
+    var cmCodecType: CMVideoCodecType { self == .h264 ? kCMVideoCodecType_H264 : kCMVideoCodecType_HEVC }
+    var isHevc: Bool { self == .hevc || self == .hevc10 }
+    var is10Bit: Bool { self == .hevc10 }
+    var wireCodec: LrdpCodec {
+        switch self {
+        case .h264: return LRDP_CODEC_H264
+        case .hevc: return LRDP_CODEC_HEVC
+        case .hevc10: return LRDP_CODEC_HEVC_10BIT
+        }
+    }
 }
 
 struct EncodedFrame {
@@ -47,36 +63,40 @@ final class VideoEncoder {
     }
 
     func configure(width: UInt32, height: UInt32, fps: UInt32, bitrate: UInt32, codec: EncoderCodec = .h264) -> Bool {
-        lock.lock()
-        defer { lock.unlock() }
-
         let w = Int32(width & ~1)
         let h = Int32(height & ~1)
         let f = Int32(max(15, min(240, fps)))
-        let b = Int32(max(2_000_000, min(250_000_000, bitrate)))
+        let b = Int32(max(2_000_000, min(500_000_000, bitrate)))
 
+        lock.lock()
         if session != nil && w == self.width && h == self.height && f == self.fps && b == self.bitrate && codec == self.activeCodec {
+            lock.unlock()
             return true
         }
-
-        if let existing = session {
-            VTCompressionSessionInvalidate(existing)
-            session = nil
-        }
-
+        let existing = session
+        session = nil
         self.width = w
         self.height = h
         self.fps = f
         self.bitrate = b
         self.activeCodec = codec
         self.forceNextKeyframe = true
+        lock.unlock()
 
-        if createSession(width: w, height: h, fps: f, bitrate: b, codec: codec, lowLatencySpec: true) {
+        // MUST invalidate outside self.lock so vtencoder-callback-queue cannot AB-BA deadlock on self.lock!
+        if let old = existing {
+            VTCompressionSessionInvalidate(old)
+        }
+
+        // ALWAYS prefer EnableLowLatencyRateControl=true: without it, Apple M4 VideoToolbox adds ~100ms lookahead delay!
+        if let s = createSession(width: w, height: h, fps: f, bitrate: b, codec: codec, lowLatencySpec: true) {
+            lock.lock(); session = s; lock.unlock()
             serverLog("[VideoEncoder] initialized \(codec.name) \(w)x\(h) @ \(f)fps \(b / 1_000_000)Mbps (low-latency)")
             return true
         }
         serverLog("[VideoEncoder] low-latency spec failed for \(codec.name), retrying standard real-time...")
-        if createSession(width: w, height: h, fps: f, bitrate: b, codec: codec, lowLatencySpec: false) {
+        if let s = createSession(width: w, height: h, fps: f, bitrate: b, codec: codec, lowLatencySpec: false) {
+            lock.lock(); session = s; lock.unlock()
             serverLog("[VideoEncoder] initialized \(codec.name) \(w)x\(h) @ \(f)fps \(b / 1_000_000)Mbps (real-time)")
             return true
         }
@@ -84,7 +104,7 @@ final class VideoEncoder {
         return false
     }
 
-    private func createSession(width: Int32, height: Int32, fps: Int32, bitrate: Int32, codec: EncoderCodec, lowLatencySpec: Bool) -> Bool {
+    private func createSession(width: Int32, height: Int32, fps: Int32, bitrate: Int32, codec: EncoderCodec, lowLatencySpec: Bool) -> VTCompressionSession? {
         var spec: [CFString: Any] = [:]
         if lowLatencySpec {
             spec[kVTVideoEncoderSpecification_EnableLowLatencyRateControl] = kCFBooleanTrue
@@ -111,18 +131,23 @@ final class VideoEncoder {
         )
         guard status == noErr, let s = newSession else {
             serverLog("[VideoEncoder] VTCompressionSessionCreate(\(codec.name)) failed status=\(status)")
-            return false
+            return nil
         }
 
         VTSessionSetProperty(s, key: kVTCompressionPropertyKey_RealTime, value: kCFBooleanTrue)
         VTSessionSetProperty(s, key: kVTCompressionPropertyKey_AllowFrameReordering, value: kCFBooleanFalse)
-        if codec == .hevc {
+        if codec == .hevc10 {
+            VTSessionSetProperty(s, key: kVTCompressionPropertyKey_ProfileLevel, value: kVTProfileLevel_HEVC_Main10_AutoLevel)
+        } else if codec == .hevc {
             VTSessionSetProperty(s, key: kVTCompressionPropertyKey_ProfileLevel, value: kVTProfileLevel_HEVC_Main_AutoLevel)
         } else {
             VTSessionSetProperty(s, key: kVTCompressionPropertyKey_ProfileLevel, value: kVTProfileLevel_H264_High_AutoLevel)
             VTSessionSetProperty(s, key: kVTCompressionPropertyKey_H264EntropyMode, value: kVTH264EntropyMode_CABAC)
         }
         VTSessionSetProperty(s, key: kVTCompressionPropertyKey_AverageBitRate, value: NSNumber(value: bitrate))
+        if !lowLatencySpec {
+            VTSessionSetProperty(s, key: kVTCompressionPropertyKey_Quality, value: NSNumber(value: 0.92))
+        }
         VTSessionSetProperty(s, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: NSNumber(value: fps))
         VTSessionSetProperty(s, key: kVTCompressionPropertyKey_MaxKeyFrameInterval, value: NSNumber(value: fps * 2))
         VTSessionSetProperty(s, key: kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, value: NSNumber(value: 2.0))
@@ -137,10 +162,9 @@ final class VideoEncoder {
         let prepStatus = VTCompressionSessionPrepareToEncodeFrames(s)
         if prepStatus != noErr {
             VTCompressionSessionInvalidate(s)
-            return false
+            return nil
         }
-        session = s
-        return true
+        return s
     }
 
     func requestKeyframe() {
@@ -171,11 +195,12 @@ final class VideoEncoder {
 
     func invalidate() {
         lock.lock()
-        if let s = session {
-            VTCompressionSessionInvalidate(s)
-            session = nil
-        }
+        let old = session
+        session = nil
         lock.unlock()
+        if let s = old {
+            VTCompressionSessionInvalidate(s)
+        }
     }
 
     private func handleEncodedSample(_ sampleBuffer: CMSampleBuffer) {
@@ -196,13 +221,14 @@ final class VideoEncoder {
               let blockBuffer = CMSampleBufferGetDataBuffer(sampleBuffer) else { return }
 
         let subType = CMFormatDescriptionGetMediaSubType(formatDesc)
-        let frameCodec: EncoderCodec = (subType == kCMVideoCodecType_HEVC) ? .hevc : .h264
+        let curCodec = self.codec
+        let frameCodec: EncoderCodec = (subType == kCMVideoCodecType_HEVC) ? (curCodec == .hevc10 ? .hevc10 : .hevc) : .h264
         let dims = CMVideoFormatDescriptionGetDimensions(formatDesc)
         let startCode: [UInt8] = [0x00, 0x00, 0x00, 0x01]
 
         var naluHeaderLen: Int32 = 4
         var paramCount: Int = 0
-        if frameCodec == .hevc {
+        if frameCodec.isHevc {
             CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(
                 formatDesc, parameterSetIndex: 0, parameterSetPointerOut: nil,
                 parameterSetSizeOut: nil, parameterSetCountOut: &paramCount,
@@ -222,7 +248,7 @@ final class VideoEncoder {
                 var ptr: UnsafePointer<UInt8>?
                 var size: Int = 0
                 let st: OSStatus
-                if frameCodec == .hevc {
+                if frameCodec.isHevc {
                     st = CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(
                         formatDesc, parameterSetIndex: i, parameterSetPointerOut: &ptr,
                         parameterSetSizeOut: &size, parameterSetCountOut: nil, nalUnitHeaderLengthOut: nil)

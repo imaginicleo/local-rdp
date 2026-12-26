@@ -9,7 +9,7 @@ extern "C" {
 
 // Wire protocol magic: 'L','R','D','P' (little-endian 0x5044524C)
 #define LRDP_MAGIC           0x5044524CU
-#define LRDP_PROTO_VERSION   1U
+#define LRDP_PROTO_VERSION   2U
 #define LRDP_DEFAULT_PORT    3399U
 #define LRDP_MAX_PAYLOAD     33554432U // 32 MiB safety cap
 
@@ -17,31 +17,40 @@ extern "C" {
 typedef enum LrdpMsgType {
     LRDP_MSG_CLIENT_HELLO     = 1,   // Client -> Server: capabilities & desired resolution
     LRDP_MSG_SERVER_HELLO     = 2,   // Server -> Client: active stream config
-    LRDP_MSG_VIDEO_FRAME      = 3,   // Server -> Client: encoded H.264/HEVC Annex-B frame
+    LRDP_MSG_VIDEO_FRAME      = 3,   // Server -> Client: encoded H.264/HEVC/HEVC10 Annex-B frame
     LRDP_MSG_REQUEST_IDR      = 4,   // Client -> Server: request immediate keyframe
     LRDP_MSG_RESIZE_REQUEST   = 5,   // Client -> Server: request virtual display resize
     LRDP_MSG_MOUSE_MOVE       = 10,  // Client -> Server: normalized mouse position
     LRDP_MSG_MOUSE_BUTTON     = 11,  // Client -> Server: mouse button down/up
     LRDP_MSG_MOUSE_WHEEL      = 12,  // Client -> Server: scroll wheel deltas
     LRDP_MSG_KEY_EVENT        = 13,  // Client -> Server: keyboard key down/up
+    LRDP_MSG_UNICODE_EVENT    = 14,  // Client -> Server: UTF-16LE Unicode character (Chinese IME)
+    LRDP_MSG_CURSOR_MODE      = 15,  // Client -> Server: toggle server-rendered cursor (0=local 0ms, 1=Mac)
     LRDP_MSG_CLIPBOARD_TEXT   = 20,  // Bidirectional: UTF-8 clipboard text
+    LRDP_MSG_AUDIO_PCM        = 21,  // Server -> Client: 48kHz stereo 16-bit PCM audio
     LRDP_MSG_PING             = 30,  // Client -> Server: RTT ping
     LRDP_MSG_PONG             = 31,  // Server -> Client: RTT pong
 } LrdpMsgType;
 
 // Codec IDs
 typedef enum LrdpCodec {
-    LRDP_CODEC_H264 = 1,
-    LRDP_CODEC_HEVC = 2,
+    LRDP_CODEC_H264       = 1,       // H.264 High 8-bit (NV12)
+    LRDP_CODEC_HEVC       = 2,       // H.265/HEVC Main 8-bit (NV12)
+    LRDP_CODEC_HEVC_10BIT = 3,       // H.265/HEVC Main10 10-bit (P010)
 } LrdpCodec;
 
 // Frame flags
-#define LRDP_FRAME_FLAG_KEYFRAME   (1U << 0)
+#define LRDP_FRAME_FLAG_KEYFRAME      (1U << 0)
 #define LRDP_FRAME_FLAG_DISCONTINUITY (1U << 1)
+#define LRDP_FRAME_FLAG_HEVC          (1U << 2)
+#define LRDP_FRAME_FLAG_10BIT         (1U << 3)
 
 // Client Hello flags
 #define LRDP_HELLO_FLAG_USE_VIRTUAL_DISPLAY (1U << 0)
 #define LRDP_HELLO_FLAG_SWAP_CTRL_CMD       (1U << 1)
+#define LRDP_HELLO_FLAG_ENABLE_AUDIO        (1U << 2)
+#define LRDP_HELLO_FLAG_AUTO_SHORTCUTS      (1U << 3)
+#define LRDP_HELLO_FLAG_LOCAL_CURSOR        (1U << 4)
 
 // Mouse button IDs
 typedef enum LrdpMouseButton {
@@ -144,6 +153,27 @@ typedef struct LRDP_PACKED LrdpKeyEvent {
     uint16_t vkCode;         // Windows Virtual-Key code (fallback)
     uint32_t flags;          // LRDP_KEY_FLAG_*
 } LrdpKeyEvent;
+
+// LRDP_MSG_UNICODE_EVENT (4 bytes)
+typedef struct LRDP_PACKED LrdpUnicodeEvent {
+    uint16_t utf16Unit;      // UTF-16LE code unit (supports surrogate pairs)
+    uint8_t  down;           // 1 = down, 0 = up
+    uint8_t  reserved;       // 0
+} LrdpUnicodeEvent;
+
+// LRDP_MSG_CURSOR_MODE (4 bytes)
+typedef struct LRDP_PACKED LrdpCursorMode {
+    uint8_t  showServerCursor; // 1 = Mac renders cursor in video, 0 = hide Mac cursor (0ms Windows local cursor)
+    uint8_t  reserved[3];
+} LrdpCursorMode;
+
+// LRDP_MSG_AUDIO_PCM prefix (16 bytes) followed by interleaved s16le PCM samples
+typedef struct LRDP_PACKED LrdpAudioMeta {
+    uint64_t captureTimeUs;  // Server monotonic timestamp (us)
+    uint32_t sampleRate;     // e.g. 48000
+    uint16_t channels;       // e.g. 2
+    uint16_t bitsPerSample;  // e.g. 16
+} LrdpAudioMeta;
 
 // LRDP_MSG_PING / LRDP_MSG_PONG (16 bytes)
 typedef struct LRDP_PACKED LrdpPingPong {

@@ -16,10 +16,13 @@ final class LocalRDPController: NSObject, NetworkServerDelegate, RDPTlsServerDel
 
     private let pipelineQueue = DispatchQueue(label: "com.localrdp.pipeline")
     private let encodeQueue = DispatchQueue(label: "com.localrdp.encode", qos: .userInteractive)
+    private let encodeDepthLock = NSLock()
+    private var pendingEncodeFrames: Int = 0
     private var currentFps: UInt32
     private var currentBitrate: UInt32
     private var activeCodec: EncoderCodec = .h264
     private var usingVirtualDisplay: Bool = false
+    private var showNativeServerCursor: Bool = true
     private var expectedRdpWidth: UInt32 = 0
     private var expectedRdpHeight: UInt32 = 0
     private var lastStatTimeUs: UInt64 = monotonicTimeUs()
@@ -34,7 +37,8 @@ final class LocalRDPController: NSObject, NetworkServerDelegate, RDPTlsServerDel
         self.injector = InputInjector(
             displayID: CGMainDisplayID(),
             swapCtrlCmd: config.swapCtrlCmd,
-            autoShortcutMapping: config.autoShortcutMapping
+            autoShortcutMapping: config.autoShortcutMapping,
+            scrollPixelsPerNotch: config.effectiveScrollPixelsPerNotch
         )
         super.init()
 
@@ -71,15 +75,16 @@ final class LocalRDPController: NSObject, NetworkServerDelegate, RDPTlsServerDel
                 self.statFrames = 0
                 self.statBytes = 0
             }
-            if self.server.hasActiveClient && frame.codec == .h264 {
+            if self.server.hasActiveClient {
                 self.server.sendVideoFrame(frame) { [weak self] in
                     self?.encoder.requestKeyframe()
                 }
             }
             if let rdp = self.rdpServer, rdp.hasActiveClient {
                 if self.expectedRdpWidth == 0 || (frame.width == self.expectedRdpWidth && frame.height == self.expectedRdpHeight) {
+                    let rdpCodec: Int32 = frame.codec.isHevc ? 2 : 1
                     rdp.pushVideoAnnexB(frame.annexB, width: Int32(frame.width), height: Int32(frame.height),
-                                        isKeyFrame: frame.isKeyFrame, codec: frame.codec.rawValue)
+                                        isKeyFrame: frame.isKeyFrame, codec: rdpCodec)
                 }
             }
         }
@@ -88,12 +93,26 @@ final class LocalRDPController: NSObject, NetworkServerDelegate, RDPTlsServerDel
             onFrame: { [weak self] pixelBuffer, captureUs in
                 guard let self = self else { return }
                 guard self.hasAnyActiveClient else { return }
+                self.encodeDepthLock.lock()
+                if self.pendingEncodeFrames >= 2 {
+                    self.encodeDepthLock.unlock()
+                    return // Drop stale frame instead of building up queue latency
+                }
+                self.pendingEncodeFrames += 1
+                self.encodeDepthLock.unlock()
                 self.encodeQueue.async { [weak self] in
-                    self?.encoder.encode(pixelBuffer: pixelBuffer, captureTimeUs: captureUs)
+                    guard let self = self else { return }
+                    self.encoder.encode(pixelBuffer: pixelBuffer, captureTimeUs: captureUs)
+                    self.encodeDepthLock.lock()
+                    self.pendingEncodeFrames = max(0, self.pendingEncodeFrames - 1)
+                    self.encodeDepthLock.unlock()
                 }
             },
             onAudioPcm: { [weak self] pcm in
                 guard let self = self, self.config.enableAudio else { return }
+                if self.server.hasActiveClient {
+                    self.server.sendAudioPcm(pcm)
+                }
                 if let rdp = self.rdpServer, rdp.isAudioReady {
                     rdp.pushAudioPcm(pcm)
                 }
@@ -200,7 +219,8 @@ final class LocalRDPController: NSObject, NetworkServerDelegate, RDPTlsServerDel
                 if !self.virtualDisplay.isActive ||
                     self.virtualDisplay.logicalWidth != mode.logicalW ||
                     self.virtualDisplay.logicalHeight != mode.logicalH ||
-                    self.virtualDisplay.scaleFactor != wantScaleFactor {
+                    self.virtualDisplay.scaleFactor != wantScaleFactor ||
+                    abs(self.virtualDisplay.refreshRate - Double(targetFps)) > 0.5 {
                     let stopSem = DispatchSemaphore(value: 0)
                     Task {
                         await self.capturer.stop()
@@ -222,7 +242,7 @@ final class LocalRDPController: NSObject, NetworkServerDelegate, RDPTlsServerDel
                 }
             }
 
-            let showServerCursor = self.server.hasActiveClient || self.config.hideRdpClientCursor
+            let showServerCursor = (self.server.hasActiveClient && self.showNativeServerCursor) || self.config.hideRdpClientCursor
             let sem = DispatchSemaphore(value: 0)
             Task {
                 do {
@@ -232,7 +252,8 @@ final class LocalRDPController: NSObject, NetworkServerDelegate, RDPTlsServerDel
                         pixelHeight: capH,
                         fps: targetFps,
                         showsCursor: showServerCursor,
-                        captureAudio: self.config.enableAudio
+                        captureAudio: self.config.enableAudio,
+                        use10Bit: targetCodec.is10Bit
                     )
                     self.injector.updateDisplay(info.displayID)
                     _ = self.encoder.configure(
@@ -246,7 +267,7 @@ final class LocalRDPController: NSObject, NetworkServerDelegate, RDPTlsServerDel
                         self.server.sendServerHello(
                             width: info.pixelW, height: info.pixelH,
                             logicalWidth: info.logicalW, logicalHeight: info.logicalH,
-                            fps: targetFps, isVirtual: self.usingVirtualDisplay
+                            fps: targetFps, codec: targetCodec.wireCodec, isVirtual: self.usingVirtualDisplay
                         )
                     }
                     if self.hasAnyActiveClient {
@@ -272,37 +293,41 @@ final class LocalRDPController: NSObject, NetworkServerDelegate, RDPTlsServerDel
 
     // MARK: - NetworkServerDelegate (Custom Low-Latency Protocol :3399)
 
+    private func normalizeScalePercent(_ raw: UInt32) -> UInt32 {
+        if raw >= 100 && raw <= 200 { return raw }
+        if raw == 2 { return 200 }
+        if raw == 1 { return 100 }
+        return config.isHiDPIEnabled ? config.effectiveHiDPIScalePercent : 100
+    }
+
+    private func resolveCustomCodec(_ raw: UInt32) -> EncoderCodec {
+        switch raw {
+        case LRDP_CODEC_HEVC_10BIT.rawValue: return .hevc10
+        case LRDP_CODEC_HEVC.rawValue: return .hevc
+        default: return .h264
+        }
+    }
+
     func serverDidConnectClient(_ server: NetworkServer, hello: ClientHelloInfo) {
-        serverLog("[Main] Custom ClientHello desired=\(hello.desiredWidth)x\(hello.desiredHeight)@\(hello.desiredFps) bitrate=\(hello.desiredBitrate)")
+        let reqCodec = resolveCustomCodec(hello.codec)
+        let reqScalePct = normalizeScalePercent(hello.scaleFactor)
+        showNativeServerCursor = (hello.flags & LRDP_HELLO_FLAG_LOCAL_CURSOR) == 0
+        serverLog("[Main] Native v2 ClientHello desired=\(hello.desiredWidth)x\(hello.desiredHeight)@\(hello.desiredFps)fps scale=\(reqScalePct)% codec=\(reqCodec.name) bitrate=\(hello.desiredBitrate / 1_000_000)Mbps localCursor=\(!showNativeServerCursor)")
         injector.setSwapCtrlCmd((hello.flags & LRDP_HELLO_FLAG_SWAP_CTRL_CMD) != 0 || config.swapCtrlCmd)
-        if hello.desiredBitrate >= 2_000_000 { currentBitrate = min(hello.desiredBitrate, 250_000_000) }
+        if hello.desiredBitrate >= 2_000_000 { currentBitrate = min(hello.desiredBitrate, 500_000_000) }
         let targetFps = (hello.desiredFps >= 15 && hello.desiredFps <= 240) ? hello.desiredFps : currentFps
         let wantVirtual = (hello.flags & LRDP_HELLO_FLAG_USE_VIRTUAL_DISPLAY) != 0
-        let dims = capturer.activeDimensions
-        let needReconfig = dims.pixelW == 0 || activeCodec != .h264 ||
-            (wantVirtual && !usingVirtualDisplay) ||
-            (hello.desiredWidth >= 640 && hello.desiredHeight >= 480 && (wantVirtual || usingVirtualDisplay) &&
-             (dims.pixelW != (hello.desiredWidth & ~1) || dims.pixelH != (hello.desiredHeight & ~1))) ||
-            targetFps != currentFps
-
-        if needReconfig {
-            let w = hello.desiredWidth >= 640 ? hello.desiredWidth : config.defaultWidth
-            let h = hello.desiredHeight >= 480 ? hello.desiredHeight : config.defaultHeight
-            let s = (hello.scaleFactor == 1 || hello.scaleFactor == 2) ? hello.scaleFactor : config.defaultScale
-            ensureDisplayAndCapture(width: w, height: h, scalePercent: s == 2 ? 200 : 100, fps: targetFps, forceVirtual: wantVirtual || usingVirtualDisplay, codec: .h264)
-        } else {
-            _ = encoder.configure(width: dims.pixelW, height: dims.pixelH, fps: targetFps, bitrate: currentBitrate, codec: .h264)
-            server.sendServerHello(width: dims.pixelW, height: dims.pixelH, logicalWidth: dims.logicalW, logicalHeight: dims.logicalH, fps: targetFps, isVirtual: usingVirtualDisplay)
-            pushFreshKeyframe()
-        }
+        let w = hello.desiredWidth >= 640 ? hello.desiredWidth : config.defaultWidth
+        let h = hello.desiredHeight >= 480 ? hello.desiredHeight : config.defaultHeight
+        ensureDisplayAndCapture(width: w, height: h, scalePercent: reqScalePct, fps: targetFps, forceVirtual: wantVirtual || usingVirtualDisplay, codec: reqCodec)
     }
 
     func serverDidDisconnectClient(_ server: NetworkServer) { injector.releaseAll() }
     func serverDidRequestIDR(_ server: NetworkServer) { pushFreshKeyframe() }
     func serverDidRequestResize(_ server: NetworkServer, resize: ResizeInfo) {
         let fps = (resize.fps >= 15 && resize.fps <= 240) ? resize.fps : currentFps
-        let scale: UInt32 = (resize.scaleFactor == 2) ? 2 : 1
-        ensureDisplayAndCapture(width: resize.width, height: resize.height, scalePercent: scale == 2 ? 200 : 100, fps: fps, forceVirtual: true, codec: .h264)
+        let scalePct = normalizeScalePercent(resize.scaleFactor)
+        ensureDisplayAndCapture(width: resize.width, height: resize.height, scalePercent: scalePct, fps: fps, forceVirtual: true, codec: activeCodec)
     }
     func serverDidReceiveMouseMove(_ server: NetworkServer, normX: Float, normY: Float) { injector.handleMouseMove(normX: normX, normY: normY) }
     func serverDidReceiveMouseButton(_ server: NetworkServer, normX: Float, normY: Float, button: UInt8, down: Bool, clickCount: UInt32) {
@@ -313,6 +338,14 @@ final class LocalRDPController: NSObject, NetworkServerDelegate, RDPTlsServerDel
     }
     func serverDidReceiveKeyEvent(_ server: NetworkServer, scanCode: UInt16, vkCode: UInt16, flags: UInt32) {
         injector.handleKeyEvent(scanCode: scanCode, vkCode: vkCode, flags: flags)
+    }
+    func serverDidReceiveUnicodeEvent(_ server: NetworkServer, utf16Unit: UInt16, down: Bool) {
+        injector.handleUnicodeEvent(utf16Unit: utf16Unit, down: down)
+    }
+    func serverDidSetCursorMode(_ server: NetworkServer, showServerCursor: Bool) {
+        showNativeServerCursor = showServerCursor
+        capturer.setShowsCursor(showServerCursor)
+        serverLog("[Main] Native cursor mode -> \(showServerCursor ? "Mac server cursor" : "0ms Windows local cursor")")
     }
     func serverDidReceiveClipboardText(_ server: NetworkServer, text: String) { clipboard.applyRemoteText(text) }
 

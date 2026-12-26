@@ -5,15 +5,17 @@
 #include <wrl/client.h>
 #include <cstdint>
 #include <functional>
+#include "local_rdp_proto.h"
 
 using Microsoft::WRL::ComPtr;
 
 struct DecodedFrame {
-    // Either GPU NV12 texture (dxgiTexture != nullptr) OR CPU NV12 planes (cpuData != nullptr)
+    // Either GPU NV12/P010 texture (dxgiTexture != nullptr) OR CPU planes (cpuData != nullptr)
     ComPtr<ID3D11Texture2D> dxgiTexture;
     UINT subresourceIndex = 0;
+    DXGI_FORMAT format = DXGI_FORMAT_NV12;
 
-    // CPU fallback buffer (contiguous NV12: Y plane height*stride, UV plane (height/2)*stride)
+    // CPU fallback buffer
     const uint8_t* cpuData = nullptr;
     uint32_t cpuStride = 0;
 
@@ -29,10 +31,12 @@ public:
     H264Decoder();
     ~H264Decoder();
 
-    bool initialize(IMFDXGIDeviceManager* dxgiManager, uint32_t width, uint32_t height, uint32_t fps);
+    bool initialize(IMFDXGIDeviceManager* dxgiManager, uint32_t width, uint32_t height, uint32_t fps, LrdpCodec codec = LRDP_CODEC_H264);
     void shutdown();
 
     bool isHardwareAccelerated() const { return hwAccelerated_; }
+    LrdpCodec activeCodec() const { return codec_; }
+    DXGI_FORMAT outputFormat() const { return outputFormat_; }
 
     /// Feeds one Annex-B frame and invokes onDecoded for every produced frame (typically 1 immediately in low-latency mode).
     bool decode(const uint8_t* annexB, size_t size, uint64_t ptsUs, bool isKeyFrame,
@@ -54,6 +58,8 @@ private:
     uint32_t cropX_ = 0;
     uint32_t cropY_ = 0;
     uint32_t fps_ = 60;
+    LrdpCodec codec_ = LRDP_CODEC_H264;
+    DXGI_FORMAT outputFormat_ = DXGI_FORMAT_NV12;
     UINT32 outputSampleSize_ = 0;
     bool outputProvidesSamples_ = false;
 };

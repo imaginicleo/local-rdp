@@ -7,6 +7,7 @@ final class InputInjector {
     private var displayID: CGDirectDisplayID
     private var swapCtrlCmd: Bool
     private var autoShortcutMapping: Bool
+    private var scrollPixelsPerNotch: Double
 
     private var pressedButtons: Set<UInt8> = []
     private var pressedKeys: Set<CGKeyCode> = []
@@ -42,10 +43,11 @@ final class InputInjector {
         0x1D, // 0
     ]
 
-    init(displayID: CGDirectDisplayID, swapCtrlCmd: Bool, autoShortcutMapping: Bool = true) {
+    init(displayID: CGDirectDisplayID, swapCtrlCmd: Bool, autoShortcutMapping: Bool = true, scrollPixelsPerNotch: Double = 96.0) {
         self.displayID = displayID
         self.swapCtrlCmd = swapCtrlCmd
         self.autoShortcutMapping = autoShortcutMapping
+        self.scrollPixelsPerNotch = scrollPixelsPerNotch
         self.eventSource = CGEventSource(stateID: .hidSystemState)
     }
 
@@ -147,8 +149,9 @@ final class InputInjector {
             moveEv.flags = flags
             moveEv.post(tap: .cghidEventTap)
         }
-        let pxY = Int32((Double(deltaY) / 120.0) * 36.0)
-        let pxX = Int32((-Double(deltaX) / 120.0) * 36.0)
+        let pxPerNotch = scrollPixelsPerNotch
+        let pxY = Int32((Double(deltaY) / 120.0) * pxPerNotch)
+        let pxX = Int32((-Double(deltaX) / 120.0) * pxPerNotch)
         if pxY == 0 && pxX == 0 { return }
 
         if let ev = CGEvent(scrollWheelEvent2Source: eventSource, units: .pixel, wheelCount: 2, wheel1: pxY, wheel2: pxX, wheel3: 0) {

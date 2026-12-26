@@ -24,8 +24,13 @@ struct ServerConfig: Codable {
     var hideRdpClientCursor: Bool = false
     var enableHiDPI: Bool? = true          // Pseudo-Retina HiDPI supersampling for 2K/4K virtual displays
     var hidpiScalePercent: UInt32? = 125   // Default 125% (2K -> 2048x1152 HiDPI, 4K -> 3072x1728 or client DPI)
+    var scrollPixelsPerNotch: Double? = 96.0 // Matches Windows default 3-line (~100px) scroll wheel feel
 
     var isHiDPIEnabled: Bool { enableHiDPI ?? true }
+    var effectiveScrollPixelsPerNotch: Double {
+        let v = scrollPixelsPerNotch ?? 96.0
+        return max(12.0, min(300.0, v))
+    }
     var effectiveHiDPIScalePercent: UInt32 {
         let v = hidpiScalePercent ?? 125
         return max(100, min(200, v))

@@ -15,6 +15,7 @@ uint64_t monotonicTimeUs();
 struct NetCallbacks {
     std::function<void(const LrdpServerHello&)> onServerHello;
     std::function<void(const LrdpVideoFrameMeta&, const uint8_t*, size_t)> onVideoFrame;
+    std::function<void(const LrdpAudioMeta&, const uint8_t*, size_t)> onAudioPcm;
     std::function<void(const LrdpPingPong&)> onPong;
     std::function<void(const std::string&)> onClipboardText;
     std::function<void()> onDisconnected;
@@ -36,6 +37,8 @@ public:
     bool sendMouseButton(float normX, float normY, uint8_t button, bool down, uint32_t clickCount = 0);
     bool sendMouseWheel(float normX, float normY, int32_t deltaX, int32_t deltaY);
     bool sendKeyEvent(uint16_t scanCode, uint16_t vkCode, uint32_t flags);
+    bool sendUnicodeEvent(uint16_t utf16Unit, bool down);
+    bool sendCursorMode(bool showServerCursor);
     bool sendClipboardText(const std::string& utf8);
     bool sendPing();
 

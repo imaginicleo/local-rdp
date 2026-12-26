@@ -9,6 +9,8 @@ add_executable(local_rdp_client
     src/NetClient.cpp
     src/H264Decoder.cpp
     src/D3D11Renderer.cpp
+    src/AudioPlayer.cpp
+    src/TopBar.cpp
 )
 
 target_include_directories(local_rdp_client PRIVATE
@@ -22,6 +24,10 @@ target_compile_definitions(local_rdp_client PRIVATE
     UNICODE
     _UNICODE
 )
+
+if (MSVC)
+    target_compile_options(local_rdp_client PRIVATE /utf-8)
+endif()
 
 target_link_libraries(local_rdp_client PRIVATE
     ws2_32

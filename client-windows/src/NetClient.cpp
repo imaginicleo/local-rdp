@@ -45,7 +45,7 @@ bool NetClient::connectTo(const std::string& host, uint16_t port, NetCallbacks c
 
     BOOL nodelay = TRUE;
     setsockopt(s, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&nodelay), sizeof(nodelay));
-    int bufSize = 4 * 1024 * 1024;
+    int bufSize = 8 * 1024 * 1024;
     setsockopt(s, SOL_SOCKET, SO_RCVBUF, reinterpret_cast<const char*>(&bufSize), sizeof(bufSize));
     setsockopt(s, SOL_SOCKET, SO_SNDBUF, reinterpret_cast<const char*>(&bufSize), sizeof(bufSize));
 
@@ -161,6 +161,13 @@ void NetClient::readLoop() {
                 callbacks_.onVideoFrame(meta, payload.data() + sizeof(meta), payload.size() - sizeof(meta));
             }
             break;
+        case LRDP_MSG_AUDIO_PCM:
+            if (payload.size() > sizeof(LrdpAudioMeta) && callbacks_.onAudioPcm) {
+                LrdpAudioMeta meta{};
+                memcpy(&meta, payload.data(), sizeof(meta));
+                callbacks_.onAudioPcm(meta, payload.data() + sizeof(meta), payload.size() - sizeof(meta));
+            }
+            break;
         case LRDP_MSG_PONG:
             if (payload.size() >= sizeof(LrdpPingPong) && callbacks_.onPong) {
                 LrdpPingPong pp{};
@@ -236,6 +243,20 @@ bool NetClient::sendKeyEvent(uint16_t scanCode, uint16_t vkCode, uint32_t flags)
     ev.vkCode = vkCode;
     ev.flags = flags;
     return sendPacket(LRDP_MSG_KEY_EVENT, 0, &ev, sizeof(ev));
+}
+
+bool NetClient::sendUnicodeEvent(uint16_t utf16Unit, bool down) {
+    LrdpUnicodeEvent ev{};
+    ev.utf16Unit = utf16Unit;
+    ev.down = down ? 1 : 0;
+    ev.reserved = 0;
+    return sendPacket(LRDP_MSG_UNICODE_EVENT, 0, &ev, sizeof(ev));
+}
+
+bool NetClient::sendCursorMode(bool showServerCursor) {
+    LrdpCursorMode cm{};
+    cm.showServerCursor = showServerCursor ? 1 : 0;
+    return sendPacket(LRDP_MSG_CURSOR_MODE, 0, &cm, sizeof(cm));
 }
 
 bool NetClient::sendClipboardText(const std::string& utf8) {

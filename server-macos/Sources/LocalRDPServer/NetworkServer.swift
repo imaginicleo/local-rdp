@@ -28,6 +28,8 @@ protocol NetworkServerDelegate: AnyObject {
     func serverDidReceiveMouseButton(_ server: NetworkServer, normX: Float, normY: Float, button: UInt8, down: Bool, clickCount: UInt32)
     func serverDidReceiveMouseWheel(_ server: NetworkServer, normX: Float, normY: Float, deltaX: Int32, deltaY: Int32)
     func serverDidReceiveKeyEvent(_ server: NetworkServer, scanCode: UInt16, vkCode: UInt16, flags: UInt32)
+    func serverDidReceiveUnicodeEvent(_ server: NetworkServer, utf16Unit: UInt16, down: Bool)
+    func serverDidSetCursorMode(_ server: NetworkServer, showServerCursor: Bool)
     func serverDidReceiveClipboardText(_ server: NetworkServer, text: String)
 }
 
@@ -47,7 +49,8 @@ final class NetworkServer {
     private let backlogLock = NSLock()
     private var pendingFrames: Int = 0
     private var needKeyframeRecovery: Bool = false
-    private let maxPendingFrames = 4
+    private let maxPendingFrames = 6
+    private var clientAudioEnabled: Bool = true
 
     init(port: UInt16) {
         self.port = port
@@ -118,7 +121,7 @@ final class NetworkServer {
             var yes: Int32 = 1
             setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &yes, socklen_t(MemoryLayout<Int32>.size))
             setsockopt(cfd, SOL_SOCKET, SO_NOSIGPIPE, &yes, socklen_t(MemoryLayout<Int32>.size))
-            var bufSize: Int32 = 4 * 1024 * 1024
+            var bufSize: Int32 = 8 * 1024 * 1024
             setsockopt(cfd, SOL_SOCKET, SO_SNDBUF, &bufSize, socklen_t(MemoryLayout<Int32>.size))
             setsockopt(cfd, SOL_SOCKET, SO_RCVBUF, &bufSize, socklen_t(MemoryLayout<Int32>.size))
 
@@ -236,6 +239,9 @@ final class NetworkServer {
                 scaleFactor: Wire.readU32LE(payload, at: 20),
                 flags: header.flags
             )
+            stateLock.lock()
+            clientAudioEnabled = (header.flags & LRDP_HELLO_FLAG_ENABLE_AUDIO) != 0
+            stateLock.unlock()
             delegate?.serverDidConnectClient(self, hello: info)
 
         case LRDP_MSG_REQUEST_IDR.rawValue:
@@ -281,6 +287,17 @@ final class NetworkServer {
             let flags = Wire.readU32LE(payload, at: 4)
             delegate?.serverDidReceiveKeyEvent(self, scanCode: scan, vkCode: vk, flags: flags)
 
+        case LRDP_MSG_UNICODE_EVENT.rawValue:
+            guard payload.count >= 4 else { return }
+            let unit = Wire.readU16LE(payload, at: 0)
+            let down = payload[payload.startIndex + 2] != 0
+            delegate?.serverDidReceiveUnicodeEvent(self, utf16Unit: unit, down: down)
+
+        case LRDP_MSG_CURSOR_MODE.rawValue:
+            guard payload.count >= 1 else { return }
+            let show = payload[payload.startIndex] != 0
+            delegate?.serverDidSetCursorMode(self, showServerCursor: show)
+
         case LRDP_MSG_CLIPBOARD_TEXT.rawValue:
             if let text = String(data: payload, encoding: .utf8) {
                 delegate?.serverDidReceiveClipboardText(self, text: text)
@@ -325,17 +342,33 @@ final class NetworkServer {
         }
     }
 
-    func sendServerHello(width: UInt32, height: UInt32, logicalWidth: UInt32, logicalHeight: UInt32, fps: UInt32, isVirtual: Bool) {
+    func sendServerHello(width: UInt32, height: UInt32, logicalWidth: UInt32, logicalHeight: UInt32, fps: UInt32, codec: LrdpCodec = LRDP_CODEC_H264, isVirtual: Bool) {
         let payload = Wire.makeServerHelloPayload(
             width: width,
             height: height,
             logicalWidth: logicalWidth,
             logicalHeight: logicalHeight,
             fps: fps,
-            codec: LRDP_CODEC_H264,
+            codec: codec,
             isVirtual: isVirtual
         )
         sendControlPacket(type: LRDP_MSG_SERVER_HELLO, payload: payload)
+    }
+
+    func sendAudioPcm(_ pcmData: Data) {
+        guard !pcmData.isEmpty else { return }
+        stateLock.lock()
+        let active = (clientFd >= 0 && clientAudioEnabled)
+        stateLock.unlock()
+        guard active else { return }
+
+        var payload = Data(capacity: 16 + pcmData.count)
+        Wire.appendU64LE(&payload, monotonicTimeUs())
+        Wire.appendU32LE(&payload, 48000)
+        Wire.appendU16LE(&payload, 2)
+        Wire.appendU16LE(&payload, 16)
+        payload.append(pcmData)
+        sendControlPacket(type: LRDP_MSG_AUDIO_PCM, payload: payload)
     }
 
     func sendClipboardText(_ text: String) {
@@ -369,6 +402,8 @@ final class NetworkServer {
             return
         }
         var frameFlags: UInt32 = frame.isKeyFrame ? LRDP_FRAME_FLAG_KEYFRAME : 0
+        if frame.codec.isHevc { frameFlags |= LRDP_FRAME_FLAG_HEVC }
+        if frame.codec.is10Bit { frameFlags |= LRDP_FRAME_FLAG_10BIT }
         if needKeyframeRecovery && frame.isKeyFrame {
             frameFlags |= LRDP_FRAME_FLAG_DISCONTINUITY
             needKeyframeRecovery = false

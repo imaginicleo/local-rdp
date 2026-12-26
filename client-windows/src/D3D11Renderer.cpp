@@ -13,12 +13,19 @@ struct ShaderConstants {
     float uvOffsetY;
     float uvScaleX;
     float uvScaleY;
+    float texelX;
+    float texelY;
+    float sharpness;
+    float pad;
 };
 
 static const char* kShaderSource = R"(
 cbuffer FrameParams : register(b0) {
     float2 uvOffset;
     float2 uvScale;
+    float2 texelSize;
+    float  sharpness;
+    float  pad;
 };
 
 struct VSOut {
@@ -34,15 +41,13 @@ VSOut VSMain(uint vid : SV_VertexID) {
     return o;
 }
 
-Texture2D<float>  yTex  : register(t0);
-Texture2D<float2> uvTex : register(t1);
-SamplerState      samp  : register(s0);
+Texture2D<float>  yTex      : register(t0);
+Texture2D<float2> uvTex     : register(t1);
+SamplerState      sampLin   : register(s0);
+SamplerState      sampY     : register(s1);
 
-float4 PSMain(VSOut i) : SV_Target {
-    float yRaw = yTex.Sample(samp, i.uv);
-    float2 uvRaw = uvTex.Sample(samp, i.uv);
-
-    // BT.709 video range [16..235] / [16..240] -> full range RGB
+float3 yuvToRgb(float yRaw, float2 uvRaw) {
+    // BT.709 video range [16..235] / [16..240] -> full range RGB (works for both NV12 R8_UNORM and P010 R16_UNORM)
     float y  = (yRaw - (16.0f / 255.0f)) * (255.0f / 219.0f);
     float cb = (uvRaw.x - (128.0f / 255.0f)) * (255.0f / 224.0f);
     float cr = (uvRaw.y - (128.0f / 255.0f)) * (255.0f / 224.0f);
@@ -50,7 +55,29 @@ float4 PSMain(VSOut i) : SV_Target {
     float r = saturate(y + 1.5748f * cr);
     float g = saturate(y - 0.187324f * cb - 0.468124f * cr);
     float b = saturate(y + 1.8556f * cb);
-    return float4(r, g, b, 1.0f);
+    return float3(r, g, b);
+}
+
+float4 PSMain(VSOut i) : SV_Target {
+    float yC = yTex.Sample(sampY, i.uv);
+    float2 uvC = uvTex.Sample(sampLin, i.uv);
+
+    if (sharpness > 0.001f) {
+        // Lightweight Contrast Adaptive Sharpening (CAS) on luma to restore 1px text crispness on 150% HiDPI
+        float yN = yTex.Sample(sampY, i.uv + float2(0.0f, -texelSize.y));
+        float yS = yTex.Sample(sampY, i.uv + float2(0.0f,  texelSize.y));
+        float yW = yTex.Sample(sampY, i.uv + float2(-texelSize.x, 0.0f));
+        float yE = yTex.Sample(sampY, i.uv + float2( texelSize.x, 0.0f));
+
+        float minY = min(yC, min(min(yN, yS), min(yW, yE)));
+        float maxY = max(yC, max(max(yN, yS), max(yW, yE)));
+        float amp  = saturate(min(minY, 1.0f - maxY) / max(maxY, 1e-4f));
+        float w    = -sqrt(amp) * (sharpness * 0.22f);
+        float ySharp = (yC + w * (yN + yS + yW + yE)) / (1.0f + 4.0f * w);
+        yC = clamp(ySharp, minY, maxY);
+    }
+
+    return float4(yuvToRgb(yC, uvC), 1.0f);
 }
 )";
 
@@ -68,6 +95,7 @@ void D3D11Renderer::shutdown() {
     srvY_.Reset();
     nv12Tex_.Reset();
     cb_.Reset();
+    pointSampler_.Reset();
     sampler_.Reset();
     ps_.Reset();
     vs_.Reset();
@@ -78,6 +106,7 @@ void D3D11Renderer::shutdown() {
     device_.Reset();
     nv12TexW_ = 0;
     nv12TexH_ = 0;
+    videoTexFormat_ = DXGI_FORMAT_UNKNOWN;
 }
 
 bool D3D11Renderer::initialize(HWND hwnd, uint32_t width, uint32_t height) {
@@ -196,6 +225,10 @@ bool D3D11Renderer::createShaders() {
     sd.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
     if (FAILED(device_->CreateSamplerState(&sd, &sampler_))) return false;
 
+    D3D11_SAMPLER_DESC psd = sd;
+    psd.Filter = D3D11_FILTER_MIN_MAG_MIP_POINT;
+    if (FAILED(device_->CreateSamplerState(&psd, &pointSampler_))) return false;
+
     D3D11_BUFFER_DESC cbd{};
     cbd.ByteWidth = sizeof(ShaderConstants);
     cbd.Usage = D3D11_USAGE_DEFAULT;
@@ -220,20 +253,21 @@ void D3D11Renderer::resizeSwapChain(uint32_t width, uint32_t height) {
     }
 }
 
-bool D3D11Renderer::ensureNv12Texture(uint32_t texW, uint32_t texH, bool cpuWritable) {
-    if (nv12Tex_ && nv12TexW_ == texW && nv12TexH_ == texH && nv12CpuWritable_ == cpuWritable) {
+bool D3D11Renderer::ensureVideoTexture(uint32_t texW, uint32_t texH, DXGI_FORMAT format, bool cpuWritable) {
+    if (nv12Tex_ && nv12TexW_ == texW && nv12TexH_ == texH && videoTexFormat_ == format && nv12CpuWritable_ == cpuWritable) {
         return true;
     }
     srvUV_.Reset();
     srvY_.Reset();
     nv12Tex_.Reset();
 
+    const bool isP010 = (format == DXGI_FORMAT_P010);
     D3D11_TEXTURE2D_DESC td{};
     td.Width = texW;
     td.Height = texH;
     td.MipLevels = 1;
     td.ArraySize = 1;
-    td.Format = DXGI_FORMAT_NV12;
+    td.Format = isP010 ? DXGI_FORMAT_P010 : DXGI_FORMAT_NV12;
     td.SampleDesc.Count = 1;
     td.Usage = cpuWritable ? D3D11_USAGE_DYNAMIC : D3D11_USAGE_DEFAULT;
     td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
@@ -241,24 +275,26 @@ bool D3D11Renderer::ensureNv12Texture(uint32_t texW, uint32_t texH, bool cpuWrit
 
     HRESULT hr = device_->CreateTexture2D(&td, nullptr, &nv12Tex_);
     if (FAILED(hr)) {
-        fprintf(stderr, "[D3D11Renderer] CreateTexture2D(NV12 %ux%u) failed hr=0x%08lx\n", texW, texH, hr);
+        fprintf(stderr, "[D3D11Renderer] CreateTexture2D(%s %ux%u) failed hr=0x%08lx\n",
+                isP010 ? "P010" : "NV12", texW, texH, hr);
         return false;
     }
 
     D3D11_SHADER_RESOURCE_VIEW_DESC yDesc{};
-    yDesc.Format = DXGI_FORMAT_R8_UNORM;
+    yDesc.Format = isP010 ? DXGI_FORMAT_R16_UNORM : DXGI_FORMAT_R8_UNORM;
     yDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
     yDesc.Texture2D.MipLevels = 1;
     if (FAILED(device_->CreateShaderResourceView(nv12Tex_.Get(), &yDesc, &srvY_))) return false;
 
     D3D11_SHADER_RESOURCE_VIEW_DESC uvDesc{};
-    uvDesc.Format = DXGI_FORMAT_R8G8_UNORM;
+    uvDesc.Format = isP010 ? DXGI_FORMAT_R16G16_UNORM : DXGI_FORMAT_R8G8_UNORM;
     uvDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
     uvDesc.Texture2D.MipLevels = 1;
     if (FAILED(device_->CreateShaderResourceView(nv12Tex_.Get(), &uvDesc, &srvUV_))) return false;
 
     nv12TexW_ = texW;
     nv12TexH_ = texH;
+    videoTexFormat_ = td.Format;
     nv12CpuWritable_ = cpuWritable;
     return true;
 }
@@ -275,26 +311,31 @@ bool D3D11Renderer::renderFrame(const DecodedFrame& frame) {
         frame.dxgiTexture->GetDesc(&srcDesc);
         texW = srcDesc.Width;
         texH = srcDesc.Height;
-        if (!ensureNv12Texture(texW, texH, false)) return false;
+        DXGI_FORMAT fmt = (srcDesc.Format == DXGI_FORMAT_P010) ? DXGI_FORMAT_P010 : DXGI_FORMAT_NV12;
+        if (!ensureVideoTexture(texW, texH, fmt, false)) return false;
 
-        // GPU-to-GPU copy from MF decoder array slice into SRV-bindable NV12 texture
+        // GPU-to-GPU copy from MF decoder array slice into SRV-bindable NV12/P010 texture
         context_->CopySubresourceRegion(nv12Tex_.Get(), 0, 0, 0, 0, frame.dxgiTexture.Get(), frame.subresourceIndex, nullptr);
     } else if (frame.cpuData) {
         texW = frame.cpuStride ? frame.cpuStride : frame.width;
         texH = frame.codedHeight ? frame.codedHeight : frame.height;
-        if (!ensureNv12Texture(texW, texH, true)) return false;
+        DXGI_FORMAT fmt = (frame.format == DXGI_FORMAT_P010) ? DXGI_FORMAT_P010 : DXGI_FORMAT_NV12;
+        size_t bytesPerPx = (fmt == DXGI_FORMAT_P010) ? 2 : 1;
+        if (!ensureVideoTexture(texW, texH, fmt, true)) return false;
 
         D3D11_MAPPED_SUBRESOURCE mapped{};
         if (FAILED(context_->Map(nv12Tex_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) return false;
         uint8_t* dst = static_cast<uint8_t*>(mapped.pData);
         const uint8_t* srcY = frame.cpuData;
+        size_t srcPitch = static_cast<size_t>(frame.cpuStride) * bytesPerPx;
+        size_t rowBytes = static_cast<size_t>(texW) * bytesPerPx;
         for (uint32_t y = 0; y < texH; ++y) {
-            memcpy(dst + static_cast<size_t>(y) * mapped.RowPitch, srcY + static_cast<size_t>(y) * frame.cpuStride, texW);
+            memcpy(dst + static_cast<size_t>(y) * mapped.RowPitch, srcY + static_cast<size_t>(y) * srcPitch, rowBytes);
         }
-        const uint8_t* srcUV = frame.cpuData + static_cast<size_t>(texH) * frame.cpuStride;
+        const uint8_t* srcUV = frame.cpuData + static_cast<size_t>(texH) * srcPitch;
         uint8_t* dstUV = dst + static_cast<size_t>(texH) * mapped.RowPitch;
         for (uint32_t y = 0; y < texH / 2; ++y) {
-            memcpy(dstUV + static_cast<size_t>(y) * mapped.RowPitch, srcUV + static_cast<size_t>(y) * frame.cpuStride, texW);
+            memcpy(dstUV + static_cast<size_t>(y) * mapped.RowPitch, srcUV + static_cast<size_t>(y) * srcPitch, rowBytes);
         }
         context_->Unmap(nv12Tex_.Get(), 0);
     } else {
@@ -333,11 +374,16 @@ bool D3D11Renderer::renderFrame(const DecodedFrame& frame) {
     sc.uvOffsetY = static_cast<float>(frame.cropY) / static_cast<float>(texH);
     sc.uvScaleX = static_cast<float>(frame.width) / static_cast<float>(texW);
     sc.uvScaleY = static_cast<float>(frame.height) / static_cast<float>(texH);
+    sc.texelX = 1.0f / static_cast<float>(texW);
+    sc.texelY = 1.0f / static_cast<float>(texH);
+    sc.sharpness = sharpness_.load();
+    sc.pad = 0.0f;
     context_->UpdateSubresource(cb_.Get(), 0, nullptr, &sc, 0, 0);
 
+    bool is1to1 = (frame.width == swapW_ && frame.height == swapH_);
     ID3D11RenderTargetView* rtvs[] = { rtv_.Get() };
     ID3D11ShaderResourceView* srvs[] = { srvY_.Get(), srvUV_.Get() };
-    ID3D11SamplerState* samps[] = { sampler_.Get() };
+    ID3D11SamplerState* samps[] = { sampler_.Get(), is1to1 ? pointSampler_.Get() : sampler_.Get() };
     ID3D11Buffer* cbs[] = { cb_.Get() };
 
     context_->OMSetRenderTargets(1, rtvs, nullptr);
@@ -347,8 +393,9 @@ bool D3D11Renderer::renderFrame(const DecodedFrame& frame) {
     context_->VSSetShader(vs_.Get(), nullptr, 0);
     context_->VSSetConstantBuffers(0, 1, cbs);
     context_->PSSetShader(ps_.Get(), nullptr, 0);
+    context_->PSSetConstantBuffers(0, 1, cbs);
     context_->PSSetShaderResources(0, 2, srvs);
-    context_->PSSetSamplers(0, 1, samps);
+    context_->PSSetSamplers(0, 2, samps);
 
     context_->Draw(3, 0);
 

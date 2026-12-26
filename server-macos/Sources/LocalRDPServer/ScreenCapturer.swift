@@ -9,6 +9,7 @@ final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
     private let audioQueue = DispatchQueue(label: "com.localrdp.capture.audio", qos: .userInteractive)
     private let lock = NSLock()
     private var stream: SCStream?
+    private var lastConfig: SCStreamConfiguration?
     private var lastPixelBuffer: CVPixelBuffer?
     private var currentDisplayID: CGDirectDisplayID = kCGNullDirectDisplay
     private var currentPixelWidth: UInt32 = 0
@@ -46,7 +47,8 @@ final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
                pixelHeight: UInt32?,
                fps: UInt32,
                showsCursor: Bool = true,
-               captureAudio: Bool = true) async throws -> (displayID: CGDirectDisplayID, pixelW: UInt32, pixelH: UInt32, logicalW: UInt32, logicalH: UInt32) {
+               captureAudio: Bool = true,
+               use10Bit: Bool = false) async throws -> (displayID: CGDirectDisplayID, pixelW: UInt32, pixelH: UInt32, logicalW: UInt32, logicalH: UInt32) {
         await stop()
 
         var targetDisplay: SCDisplay?
@@ -89,9 +91,9 @@ final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
         cfg.width = Int(max(64, capW))
         cfg.height = Int(max(64, capH))
         cfg.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(max(15, min(240, fps))))
-        cfg.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+        cfg.pixelFormat = use10Bit ? kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
         cfg.showsCursor = showsCursor
-        cfg.queueDepth = 3
+        cfg.queueDepth = 4
         if captureAudio {
             cfg.capturesAudio = true
             cfg.excludesCurrentProcessAudio = true
@@ -108,6 +110,7 @@ final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
 
         lock.withLock {
             self.stream = newStream
+            self.lastConfig = cfg
             self.currentDisplayID = display.displayID
             self.currentPixelWidth = UInt32(cfg.width)
             self.currentPixelHeight = UInt32(cfg.height)
@@ -116,14 +119,28 @@ final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
             self.lastPixelBuffer = nil
         }
 
-        serverLog("[ScreenCapturer] started displayID=\(display.displayID) bounds=(\(bounds.origin.x),\(bounds.origin.y),\(bounds.size.width)x\(bounds.size.height)) pixel=\(cfg.width)x\(cfg.height) logical=\(logW)x\(logH) @ \(fps)fps audio=\(captureAudio)")
+        serverLog("[ScreenCapturer] started displayID=\(display.displayID) bounds=(\(bounds.origin.x),\(bounds.origin.y),\(bounds.size.width)x\(bounds.size.height)) pixel=\(cfg.width)x\(cfg.height) logical=\(logW)x\(logH) @ \(fps)fps 10bit=\(use10Bit) audio=\(captureAudio)")
         return (display.displayID, UInt32(cfg.width), UInt32(cfg.height), logW, logH)
+    }
+
+    func setShowsCursor(_ show: Bool) {
+        let pair: (SCStream, SCStreamConfiguration)? = lock.withLock {
+            guard let s = stream, let cfg = lastConfig else { return nil }
+            cfg.showsCursor = show
+            return (s, cfg)
+        }
+        if let (s, cfg) = pair {
+            Task {
+                try? await s.updateConfiguration(cfg)
+            }
+        }
     }
 
     func stop() async {
         let old: SCStream? = lock.withLock {
             let s = stream
             stream = nil
+            lastConfig = nil
             return s
         }
         if let s = old {

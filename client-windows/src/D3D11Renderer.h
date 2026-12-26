@@ -3,6 +3,7 @@
 #include <dxgi1_2.h>
 #include <mfapi.h>
 #include <wrl/client.h>
+#include <atomic>
 #include <cstdint>
 #include <mutex>
 #include <string>
@@ -22,13 +23,17 @@ public:
     bool renderFrame(const DecodedFrame& frame);
     bool captureBackbufferToBmp(const std::string& bmpPath);
 
+    /// Sets Contrast Adaptive Sharpening (CAS) strength: 0.0 (off) .. 1.0 (max). Default 0.45 for crisp 150% HiDPI text.
+    void setSharpness(float amount) { sharpness_.store(amount); }
+    float sharpness() const { return sharpness_.load(); }
+
     bool mapClientToNormalized(int clientX, int clientY, float& normX, float& normY) const;
     IMFDXGIDeviceManager* dxgiDeviceManager() const { return dxgiManager_.Get(); }
 
 private:
     bool createRenderTarget();
     bool createShaders();
-    bool ensureNv12Texture(uint32_t texW, uint32_t texH, bool cpuWritable);
+    bool ensureVideoTexture(uint32_t texW, uint32_t texH, DXGI_FORMAT format, bool cpuWritable);
 
     mutable std::mutex mutex_;
     HWND hwnd_ = nullptr;
@@ -46,13 +51,16 @@ private:
     ComPtr<ID3D11VertexShader> vs_;
     ComPtr<ID3D11PixelShader> ps_;
     ComPtr<ID3D11SamplerState> sampler_;
+    ComPtr<ID3D11SamplerState> pointSampler_;
     ComPtr<ID3D11Buffer> cb_;
+    std::atomic<float> sharpness_{0.45f};
 
     ComPtr<ID3D11Texture2D> nv12Tex_;
     ComPtr<ID3D11ShaderResourceView> srvY_;
     ComPtr<ID3D11ShaderResourceView> srvUV_;
     uint32_t nv12TexW_ = 0;
     uint32_t nv12TexH_ = 0;
+    DXGI_FORMAT videoTexFormat_ = DXGI_FORMAT_UNKNOWN;
     bool nv12CpuWritable_ = false;
 
     // Last drawn viewport for accurate mouse coordinate mapping

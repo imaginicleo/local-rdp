@@ -13,18 +13,23 @@
 #include "NetClient.h"
 #include "H264Decoder.h"
 #include "D3D11Renderer.h"
+#include "AudioPlayer.h"
+#include "TopBar.h"
 
 namespace {
 
 struct ClientConfig {
     std::string host = "127.0.0.1";
     uint16_t port = LRDP_DEFAULT_PORT;
-    uint32_t desiredWidth = 0;
-    uint32_t desiredHeight = 0;
-    uint32_t desiredFps = 60;
-    uint32_t desiredBitrate = 40000000;
-    uint32_t scaleFactor = 1;
-    bool useVirtual = false;
+    uint32_t desiredWidth = 0;       // 0 = auto detect current monitor
+    uint32_t desiredHeight = 0;      // 0 = auto detect current monitor
+    uint32_t desiredFps = 0;         // 0 = auto detect current monitor refresh rate (e.g. 160Hz)
+    uint32_t desiredBitrate = 200000000; // 200 Mbps default for 2.5GbE direct link
+    uint32_t scaleFactor = 0;        // 0 = auto HiDPI, or 100/125/150/200
+    LrdpCodec codec = LRDP_CODEC_HEVC_10BIT;
+    bool useVirtual = true;
+    bool enableAudio = true;
+    bool startFullscreen = false;
     bool swapCtrlCmd = false;
     double benchmarkSec = 0.0;
     std::string dumpFramePath;
@@ -37,12 +42,17 @@ struct AppState {
     NetClient net;
     D3D11Renderer renderer;
     H264Decoder decoder;
+    AudioPlayer audio;
+    TopBar topBar;
 
     std::mutex decodeMutex;
     uint32_t streamW = 0;
     uint32_t streamH = 0;
     uint32_t logicalW = 0;
     uint32_t logicalH = 0;
+    uint32_t activeFps = 60;
+    LrdpCodec activeCodec = LRDP_CODEC_HEVC_10BIT;
+    uint32_t currentScalePct = 125;
     bool serverIsVirtual = false;
 
     std::atomic<uint64_t> totalFrames{0};
@@ -56,6 +66,9 @@ struct AppState {
     std::atomic<bool> running{true};
 
     bool fullscreen = false;
+    bool keyGrabEnabled = true; // In fullscreen, capture Win & Alt+Tab -> Mac (escape via F11 / Ctrl+Alt+F / Ctrl+Alt+K / TopBar)
+    bool localCursorMode = true; // 0ms instant Windows local cursor (hides Mac server cursor; toggleable on TopBar or Ctrl+Alt+C)
+    HHOOK kbHook = nullptr;
     WINDOWPLACEMENT prevPlacement{sizeof(WINDOWPLACEMENT)};
 
     std::mutex clipMutex;
@@ -63,6 +76,76 @@ struct AppState {
 };
 
 static AppState* gApp = nullptr;
+
+LRESULT CALLBACK LowLevelKeyboardProc(int nCode, WPARAM wParam, LPARAM lParam) {
+    if (nCode == HC_ACTION && gApp && gApp->fullscreen && gApp->keyGrabEnabled &&
+        gApp->net.isConnected() && GetForegroundWindow() == gApp->hwnd) {
+        const auto* kb = reinterpret_cast<const KBDLLHOOKSTRUCT*>(lParam);
+        const bool down = (wParam == WM_KEYDOWN || wParam == WM_SYSKEYDOWN);
+        const bool ctrl = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
+        const bool alt = (GetAsyncKeyState(VK_MENU) & 0x8000) != 0;
+
+        // NEVER intercept local escape / control hotkeys!
+        if (kb->vkCode == VK_F11) return CallNextHookEx(nullptr, nCode, wParam, lParam);
+        if (ctrl && alt && (kb->vkCode == 'F' || kb->vkCode == 'K' || kb->vkCode == 'M' ||
+                            kb->vkCode == 'R' || kb->vkCode == 'H' || kb->vkCode == 'S' ||
+                            kb->vkCode == 'C' || kb->vkCode == VK_DELETE)) {
+            return CallNextHookEx(nullptr, nCode, wParam, lParam);
+        }
+
+        // Intercept Windows system keys (Win key, Alt+Tab, Alt+Esc, Alt+Space) and forward directly to Mac!
+        const bool isWinKey = (kb->vkCode == VK_LWIN || kb->vkCode == VK_RWIN);
+        const bool isAltCombo = alt && (kb->vkCode == VK_TAB || kb->vkCode == VK_ESCAPE || kb->vkCode == VK_SPACE);
+        if (isWinKey || isAltCombo) {
+            uint16_t scan = static_cast<uint16_t>(kb->scanCode & 0xFF);
+            bool extended = (kb->flags & LLKHF_EXTENDED) != 0;
+            uint32_t flags = (down ? LRDP_KEY_FLAG_DOWN : 0) | (extended ? LRDP_KEY_FLAG_EXTENDED : 0);
+            gApp->net.sendKeyEvent(scan, static_cast<uint16_t>(kb->vkCode), flags);
+            return 1; // Consume so Windows doesn't open Start Menu / Alt+Tab switcher
+        }
+    }
+    return CallNextHookEx(nullptr, nCode, wParam, lParam);
+}
+
+void updateKeyGrabHook() {
+    if (!gApp) return;
+    bool shouldHook = gApp->fullscreen && gApp->keyGrabEnabled;
+    if (shouldHook && !gApp->kbHook) {
+        gApp->kbHook = SetWindowsHookExW(WH_KEYBOARD_LL, LowLevelKeyboardProc, GetModuleHandleW(nullptr), 0);
+    } else if (!shouldHook && gApp->kbHook) {
+        UnhookWindowsHookEx(gApp->kbHook);
+        gApp->kbHook = nullptr;
+    }
+}
+
+void queryMonitorMode(HWND hwnd, uint32_t& outW, uint32_t& outH, uint32_t& outHz) {
+    outW = 2560; outH = 1440; outHz = 60;
+    HMONITOR mon = hwnd ? MonitorFromWindow(hwnd, MONITOR_DEFAULTTOPRIMARY)
+                        : MonitorFromPoint({0, 0}, MONITOR_DEFAULTTOPRIMARY);
+    MONITORINFOEXW mi{};
+    mi.cbSize = sizeof(mi);
+    if (GetMonitorInfoW(mon, &mi)) {
+        outW = static_cast<uint32_t>(std::max(640L, mi.rcMonitor.right - mi.rcMonitor.left)) & ~1U;
+        outH = static_cast<uint32_t>(std::max(480L, mi.rcMonitor.bottom - mi.rcMonitor.top)) & ~1U;
+        DEVMODEW dm{};
+        dm.dmSize = sizeof(dm);
+        if (EnumDisplaySettingsW(mi.szDevice, ENUM_CURRENT_SETTINGS, &dm)) {
+            if (dm.dmPelsWidth >= 640 && dm.dmPelsHeight >= 480) {
+                outW = dm.dmPelsWidth & ~1U;
+                outH = dm.dmPelsHeight & ~1U;
+            }
+            if (dm.dmDisplayFrequency >= 30 && dm.dmDisplayFrequency <= 240) {
+                outHz = dm.dmDisplayFrequency;
+            }
+        }
+    }
+}
+
+uint32_t recommendedScaleForWidth(uint32_t w) {
+    if (w >= 3600) return 150; // 4K -> 2560x1440 HiDPI (press Ctrl+Alt+H to toggle 200%/100%)
+    if (w >= 2400) return 125; // 2K -> 2048x1152 HiDPI
+    return 100;
+}
 
 std::string wideToUtf8(const wchar_t* wstr) {
     if (!wstr || !*wstr) return {};
@@ -146,6 +229,18 @@ void toggleFullscreen(HWND hwnd) {
                          mi.rcMonitor.bottom - mi.rcMonitor.top,
                          SWP_NOOWNERZORDER | SWP_FRAMECHANGED);
             gApp->fullscreen = true;
+            updateKeyGrabHook();
+            gApp->topBar.setFullscreenActive(true, hwnd);
+            // Auto-adapt Mac virtual display to this monitor's native physical resolution & refresh rate!
+            if (gApp->net.isConnected()) {
+                uint32_t mw = 0, mh = 0, mhz = 60;
+                queryMonitorMode(hwnd, mw, mh, mhz);
+                uint32_t targetHz = gApp->cfg.desiredFps ? gApp->cfg.desiredFps : mhz;
+                uint32_t targetScale = gApp->cfg.scaleFactor ? gApp->cfg.scaleFactor : recommendedScaleForWidth(mw);
+                gApp->currentScalePct = targetScale;
+                printf("[Client] Fullscreen auto-adapt -> %ux%u @ %uHz (HiDPI %u%%)\n", mw, mh, targetHz, targetScale);
+                gApp->net.sendResizeRequest(mw, mh, targetScale, targetHz);
+            }
         }
     } else {
         SetWindowLongW(hwnd, GWL_STYLE, style | WS_OVERLAPPEDWINDOW);
@@ -153,6 +248,8 @@ void toggleFullscreen(HWND hwnd) {
         SetWindowPos(hwnd, nullptr, 0, 0, 0, 0,
                      SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_FRAMECHANGED);
         gApp->fullscreen = false;
+        updateKeyGrabHook();
+        gApp->topBar.setFullscreenActive(false, hwnd);
     }
 }
 
@@ -160,17 +257,52 @@ void requestResizeToWindow(HWND hwnd) {
     if (!gApp || !gApp->net.isConnected()) return;
     RECT rc{};
     GetClientRect(hwnd, &rc);
+    uint32_t mw = 0, mh = 0, mhz = 60;
+    queryMonitorMode(hwnd, mw, mh, mhz);
     uint32_t w = static_cast<uint32_t>(std::max(640L, rc.right - rc.left)) & ~1U;
     uint32_t h = static_cast<uint32_t>(std::max(480L, rc.bottom - rc.top)) & ~1U;
-    printf("[Client] Requesting Mac virtual display resize -> %ux%u @ %ufps (scale %ux)\n",
-           w, h, gApp->cfg.desiredFps, gApp->cfg.scaleFactor);
-    gApp->net.sendResizeRequest(w, h, gApp->cfg.scaleFactor, gApp->cfg.desiredFps);
+    uint32_t targetHz = gApp->cfg.desiredFps ? gApp->cfg.desiredFps : mhz;
+    uint32_t targetScale = gApp->currentScalePct ? gApp->currentScalePct : recommendedScaleForWidth(w);
+    printf("[Client] Requesting Mac virtual display resize -> %ux%u @ %uHz (HiDPI %u%%)\n",
+           w, h, targetHz, targetScale);
+    gApp->net.sendResizeRequest(w, h, targetScale, targetHz);
+}
+
+void cycleHiDPIScale(HWND hwnd) {
+    if (!gApp || !gApp->net.isConnected()) return;
+    static const uint32_t kScales[] = { 100, 125, 150, 200 };
+    uint32_t next = 125;
+    for (size_t i = 0; i < std::size(kScales); ++i) {
+        if (kScales[i] == gApp->currentScalePct) {
+            next = kScales[(i + 1) % std::size(kScales)];
+            break;
+        }
+    }
+    gApp->currentScalePct = next;
+    uint32_t w = gApp->streamW ? gApp->streamW : 2560;
+    uint32_t h = gApp->streamH ? gApp->streamH : 1440;
+    uint32_t mw = 0, mh = 0, mhz = 60;
+    queryMonitorMode(hwnd, mw, mh, mhz);
+    uint32_t targetHz = gApp->cfg.desiredFps ? gApp->cfg.desiredFps : mhz;
+    printf("[Client] Cycling HiDPI scale -> %u%% (%ux%u @ %uHz)\n", next, w, h, targetHz);
+    gApp->net.sendResizeRequest(w, h, next, targetHz);
 }
 
 LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     if (!gApp) return DefWindowProcW(hwnd, msg, wParam, lParam);
 
     switch (msg) {
+    case WM_SETCURSOR:
+        if (LOWORD(lParam) == HTCLIENT) {
+            if (gApp->localCursorMode) {
+                SetCursor(LoadCursorW(nullptr, IDC_ARROW));
+            } else {
+                SetCursor(nullptr);
+            }
+            return TRUE;
+        }
+        break;
+
     case WM_SIZE:
         if (wParam != SIZE_MINIMIZED) {
             uint32_t w = LOWORD(lParam);
@@ -182,8 +314,11 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         return 0;
 
     case WM_MOUSEMOVE: {
+        int mx = GET_X_LPARAM(lParam);
+        int my = GET_Y_LPARAM(lParam);
+        gApp->topBar.notifyParentMouseMove(mx, my, gApp->fullscreen);
         float nx = 0.0f, ny = 0.0f;
-        if (gApp->renderer.mapClientToNormalized(GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam), nx, ny)) {
+        if (gApp->renderer.mapClientToNormalized(mx, my, nx, ny)) {
             gApp->net.sendMouseMove(nx, ny);
         }
         return 0;
@@ -261,6 +396,42 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             requestResizeToWindow(hwnd);
             return 0;
         }
+        if (down && ctrl && alt && wParam == 'H') {
+            cycleHiDPIScale(hwnd);
+            return 0;
+        }
+        if (down && ctrl && alt && wParam == 'S') {
+            float cur = gApp->renderer.sharpness();
+            float next = (cur < 0.1f) ? 0.45f : ((cur < 0.6f) ? 0.80f : 0.0f);
+            gApp->renderer.setSharpness(next);
+            printf("[Client] CAS Sharpness -> %.2f\n", next);
+            gApp->topBar.forceShow();
+            return 0;
+        }
+        if (down && ctrl && alt && wParam == 'C') {
+            gApp->localCursorMode = !gApp->localCursorMode;
+            if (gApp->net.isConnected()) {
+                gApp->net.sendCursorMode(!gApp->localCursorMode);
+            }
+            SetCursor(gApp->localCursorMode ? LoadCursorW(nullptr, IDC_ARROW) : nullptr);
+            gApp->topBar.forceShow();
+            return 0;
+        }
+        if (down && ctrl && alt && wParam == 'K') {
+            gApp->keyGrabEnabled = !gApp->keyGrabEnabled;
+            updateKeyGrabHook();
+            gApp->topBar.forceShow();
+            return 0;
+        }
+        if (down && ctrl && alt && wParam == 'M') {
+            ShowWindow(hwnd, SW_MINIMIZE);
+            return 0;
+        }
+
+        // Let Windows IME process VK_PROCESSKEY cleanly so WM_CHAR delivers Chinese text
+        if (wParam == VK_PROCESSKEY) {
+            return DefWindowProcW(hwnd, msg, wParam, lParam);
+        }
 
         uint16_t scan = static_cast<uint16_t>((lParam >> 16) & 0xFF);
         bool extended = ((lParam >> 24) & 1) != 0;
@@ -269,6 +440,16 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                          (extended ? LRDP_KEY_FLAG_EXTENDED : 0) |
                          (repeat ? LRDP_KEY_FLAG_REPEAT : 0);
         gApp->net.sendKeyEvent(scan, static_cast<uint16_t>(wParam), flags);
+        return 0;
+    }
+
+    case WM_CHAR: {
+        // Non-ASCII characters (Chinese IME, CJK punctuation, emoji surrogate pairs) -> Unicode injection
+        uint16_t ch = static_cast<uint16_t>(wParam);
+        if (ch >= 0x80) {
+            gApp->net.sendUnicodeEvent(ch, true);
+            gApp->net.sendUnicodeEvent(ch, false);
+        }
         return 0;
     }
 
@@ -296,7 +477,15 @@ ClientConfig parseArgs(int argc, char** argv) {
         else if (a == "--fps" && i + 1 < argc) c.desiredFps = static_cast<uint32_t>(atoi(argv[++i]));
         else if (a == "--bitrate" && i + 1 < argc) c.desiredBitrate = static_cast<uint32_t>(atoi(argv[++i]));
         else if (a == "--scale" && i + 1 < argc) c.scaleFactor = static_cast<uint32_t>(atoi(argv[++i]));
+        else if (a == "--codec" && i + 1 < argc) {
+            std::string cv = argv[++i];
+            if (cv == "hevc10" || cv == "h265-10" || cv == "10bit") c.codec = LRDP_CODEC_HEVC_10BIT;
+            else if (cv == "hevc" || cv == "h265") c.codec = LRDP_CODEC_HEVC;
+            else if (cv == "h264" || cv == "avc") c.codec = LRDP_CODEC_H264;
+        }
         else if (a == "--virtual") c.useVirtual = true;
+        else if (a == "--no-audio") c.enableAudio = false;
+        else if (a == "--fullscreen") c.startFullscreen = true;
         else if (a == "--swap-ctrl-cmd") c.swapCtrlCmd = true;
         else if (a == "--benchmark" && i + 1 < argc) c.benchmarkSec = atof(argv[++i]);
         else if (a == "--dump-frame" && i + 1 < argc) c.dumpFramePath = argv[++i];
@@ -359,8 +548,52 @@ int main(int argc, char** argv) {
         return 1;
     }
 
+    if (app.cfg.benchmarkSec <= 0.0) {
+        TopBarCallbacks tbCbs;
+        tbCbs.onToggleKeyGrab = [&]() {
+            app.keyGrabEnabled = !app.keyGrabEnabled;
+            updateKeyGrabHook();
+        };
+        tbCbs.onToggleLocalCursor = [&]() {
+            app.localCursorMode = !app.localCursorMode;
+            if (app.net.isConnected()) {
+                app.net.sendCursorMode(!app.localCursorMode);
+            }
+        };
+        tbCbs.onSendF11 = [&]() {
+            if (app.net.isConnected()) {
+                app.net.sendKeyEvent(0x57, VK_F11, LRDP_KEY_FLAG_DOWN);
+                app.net.sendKeyEvent(0x57, VK_F11, 0);
+            }
+        };
+        tbCbs.onCycleHiDPI = [&]() { cycleHiDPIScale(app.hwnd); };
+        tbCbs.onMinimize = [&]() { ShowWindow(app.hwnd, SW_MINIMIZE); };
+        tbCbs.onToggleFullscreen = [&]() { toggleFullscreen(app.hwnd); };
+        tbCbs.onClose = [&]() { PostMessageW(app.hwnd, WM_CLOSE, 0, 0); };
+        app.topBar.create(app.hwnd, std::move(tbCbs));
+    }
+
+    if (app.cfg.enableAudio && app.cfg.benchmarkSec <= 0.0) {
+        app.audio.initialize(48000, 2, 16);
+    }
+
+    uint32_t monW = 0, monH = 0, monHz = 60;
+    queryMonitorMode(app.hwnd, monW, monH, monHz);
+    uint32_t reqW = app.cfg.desiredWidth ? app.cfg.desiredWidth : monW;
+    uint32_t reqH = app.cfg.desiredHeight ? app.cfg.desiredHeight : monH;
+    uint32_t reqFps = app.cfg.desiredFps ? app.cfg.desiredFps : monHz;
+    uint32_t reqScale = app.cfg.scaleFactor ? app.cfg.scaleFactor : recommendedScaleForWidth(reqW);
+    app.currentScalePct = reqScale;
+    app.activeFps = reqFps;
+    app.activeCodec = app.cfg.codec;
+
+    if (app.cfg.startFullscreen && app.cfg.benchmarkSec <= 0.0) {
+        toggleFullscreen(app.hwnd);
+    }
+
     NetCallbacks cbs;
     cbs.onServerHello = [&](const LrdpServerHello& hello) {
+        LrdpCodec srvCodec = static_cast<LrdpCodec>(hello.codec ? hello.codec : static_cast<uint32_t>(LRDP_CODEC_H264));
         printf("[Client] ServerHello: pixel=%ux%u logical=%ux%u @ %ufps codec=%u virtual=%u\n",
                hello.width, hello.height, hello.logicalWidth, hello.logicalHeight,
                hello.fps, hello.codec, hello.flags & 1);
@@ -369,8 +602,10 @@ int main(int argc, char** argv) {
         app.streamH = hello.height;
         app.logicalW = hello.logicalWidth;
         app.logicalH = hello.logicalHeight;
+        app.activeFps = hello.fps ? hello.fps : reqFps;
+        app.activeCodec = srvCodec;
         app.serverIsVirtual = (hello.flags & 1) != 0;
-        app.decoder.initialize(app.renderer.dxgiDeviceManager(), hello.width, hello.height, hello.fps);
+        app.decoder.initialize(app.renderer.dxgiDeviceManager(), hello.width, hello.height, app.activeFps, srvCodec);
     };
 
     cbs.onVideoFrame = [&](const LrdpVideoFrameMeta& meta, const uint8_t* data, size_t size) {
@@ -379,10 +614,13 @@ int main(int argc, char** argv) {
         app.lastEncUs.store(meta.encodeTimeUs);
 
         std::lock_guard<std::mutex> lk(app.decodeMutex);
-        if (meta.width != app.streamW || meta.height != app.streamH) {
+        LrdpCodec frameCodec = (meta.flags & LRDP_FRAME_FLAG_10BIT) ? LRDP_CODEC_HEVC_10BIT
+                             : ((meta.flags & LRDP_FRAME_FLAG_HEVC) ? LRDP_CODEC_HEVC : LRDP_CODEC_H264);
+        if (meta.width != app.streamW || meta.height != app.streamH || frameCodec != app.activeCodec) {
             app.streamW = meta.width;
             app.streamH = meta.height;
-            app.decoder.initialize(app.renderer.dxgiDeviceManager(), meta.width, meta.height, app.cfg.desiredFps);
+            app.activeCodec = frameCodec;
+            app.decoder.initialize(app.renderer.dxgiDeviceManager(), meta.width, meta.height, app.activeFps, frameCodec);
         }
 
         uint64_t t0 = monotonicTimeUs();
@@ -403,6 +641,12 @@ int main(int argc, char** argv) {
         });
     };
 
+    cbs.onAudioPcm = [&](const LrdpAudioMeta&, const uint8_t* pcm, size_t bytes) {
+        if (app.audio.isReady()) {
+            app.audio.pushPcm(pcm, bytes);
+        }
+    };
+
     cbs.onPong = [&](const LrdpPingPong& pp) {
         uint64_t now = monotonicTimeUs();
         if (now >= pp.clientTimeUs) {
@@ -421,21 +665,26 @@ int main(int argc, char** argv) {
         }
     };
 
-    printf("[Client] Connecting to %s:%u ...\n", app.cfg.host.c_str(), app.cfg.port);
+    printf("[Client] Connecting to %s:%u (requesting %ux%u @ %uHz, scale=%u%%, codec=%u, %uMbps) ...\n",
+           app.cfg.host.c_str(), app.cfg.port, reqW, reqH, reqFps, reqScale,
+           static_cast<uint32_t>(app.cfg.codec), app.cfg.desiredBitrate / 1000000U);
     if (!app.net.connectTo(app.cfg.host, app.cfg.port, std::move(cbs))) {
         fprintf(stderr, "[Client] Failed to connect to %s:%u\n", app.cfg.host.c_str(), app.cfg.port);
         return 2;
     }
 
     LrdpClientHello hello{};
-    hello.desiredWidth = app.cfg.desiredWidth;
-    hello.desiredHeight = app.cfg.desiredHeight;
-    hello.desiredFps = app.cfg.desiredFps;
+    hello.desiredWidth = reqW;
+    hello.desiredHeight = reqH;
+    hello.desiredFps = reqFps;
     hello.desiredBitrate = app.cfg.desiredBitrate;
-    hello.codec = LRDP_CODEC_H264;
-    hello.scaleFactor = app.cfg.scaleFactor;
+    hello.codec = static_cast<uint32_t>(app.cfg.codec);
+    hello.scaleFactor = reqScale;
     uint32_t helloFlags = (app.cfg.useVirtual ? LRDP_HELLO_FLAG_USE_VIRTUAL_DISPLAY : 0) |
-                          (app.cfg.swapCtrlCmd ? LRDP_HELLO_FLAG_SWAP_CTRL_CMD : 0);
+                          (app.cfg.swapCtrlCmd ? LRDP_HELLO_FLAG_SWAP_CTRL_CMD : 0) |
+                          (app.cfg.enableAudio ? LRDP_HELLO_FLAG_ENABLE_AUDIO : 0) |
+                          LRDP_HELLO_FLAG_AUTO_SHORTCUTS |
+                          (app.localCursorMode ? LRDP_HELLO_FLAG_LOCAL_CURSOR : 0);
     app.net.sendClientHello(hello, helloFlags);
     app.net.sendPing();
 
@@ -481,11 +730,21 @@ int main(int argc, char** argv) {
             double encMs = static_cast<double>(app.lastEncUs.load()) / 1000.0;
             double decMs = static_cast<double>(app.lastDecUs.load()) / 1000.0;
 
-            wchar_t title[256];
-            swprintf_s(title, L"LocalRDP [%hs] %ux%u | %.1f fps | RTT %.2fms | Enc %.2fms | Dec %.2fms | %.1f Mbps | %s [F11=Full Ctrl+Alt+R=Resize]",
-                       app.cfg.host.c_str(), app.streamW, app.streamH, fps, rttMs, encMs, decMs, mbps,
-                       app.decoder.isHardwareAccelerated() ? L"NVDEC/DXVA" : L"CPU");
+            const wchar_t* codecTag = (app.activeCodec == LRDP_CODEC_HEVC_10BIT) ? L"HEVC10"
+                                    : (app.activeCodec == LRDP_CODEC_HEVC ? L"HEVC" : L"H264");
+            const wchar_t* fmtTag = (app.decoder.outputFormat() == DXGI_FORMAT_P010) ? L"P010" : L"NV12";
+            wchar_t title[320];
+            swprintf_s(title, L"LocalRDP v2 [%hs] %ux%u@%uHz (%s/%s) | %.1f fps | RTT %.2fms | Enc %.2fms | Dec %.2fms | %.1f Mbps | %s [F11=Full Ctrl+Alt+R=Resize Ctrl+Alt+H=HiDPI %u%%]",
+                       app.cfg.host.c_str(), app.streamW, app.streamH, app.activeFps, codecTag, fmtTag,
+                       fps, rttMs, encMs, decMs, mbps,
+                       app.decoder.isHardwareAccelerated() ? L"NVDEC/DXVA" : L"CPU",
+                       app.currentScalePct);
             SetWindowTextW(app.hwnd, title);
+
+            wchar_t barStatus[160];
+            swprintf_s(barStatus, L"%hs | %ux%u@%uHz %s | %.0f fps | %.1fms",
+                       app.cfg.host.c_str(), app.streamW, app.streamH, app.activeFps, codecTag, fps, rttMs + decMs);
+            app.topBar.tick(barStatus, app.currentScalePct, app.keyGrabEnabled, app.localCursorMode);
             lastHudUs = now;
         }
 
@@ -501,7 +760,8 @@ int main(int argc, char** argv) {
                 break;
             }
         }
-        Sleep(5);
+        // Zero-latency wakeup on any mouse/keyboard/window message (instead of Sleep(5)!)
+        MsgWaitForMultipleObjects(0, nullptr, FALSE, 5, QS_ALLINPUT);
     }
 
     double totalSec = std::max(0.001, static_cast<double>(monotonicTimeUs() - startUs) / 1000000.0);
@@ -517,6 +777,10 @@ int main(int argc, char** argv) {
            static_cast<double>(app.lastDecUs.load()) / 1000.0,
            app.frameDumped.load() ? "YES" : "NO");
 
+    if (app.kbHook) {
+        UnhookWindowsHookEx(app.kbHook);
+        app.kbHook = nullptr;
+    }
     RemoveClipboardFormatListener(app.hwnd);
     app.net.disconnect();
     app.decoder.shutdown();
