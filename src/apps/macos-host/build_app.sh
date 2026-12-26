@@ -2,7 +2,7 @@
 set -euo pipefail
 
 ROOT_DIR="$HOME/code/local-rdp"
-SERVER_DIR="$ROOT_DIR/server-macos"
+SERVER_DIR="$ROOT_DIR/src/apps/macos-host"
 BUILD_DIR="$ROOT_DIR/build"
 APP_DIR="$BUILD_DIR/LocalRDPServer.app"
 CONTENTS="$APP_DIR/Contents"
@@ -13,13 +13,13 @@ CERT_CN="LocalRDP Dev Signing"
 
 # Sync single-source-of-truth headers and C++23 RDP core into SwiftPM package tree
 mkdir -p "$SERVER_DIR/Sources/RDPCoreCpp/c_include"
-cp -f "$ROOT_DIR/proto/local_rdp_proto.h" "$SERVER_DIR/Sources/ObjCBridge/include/local_rdp_proto.h"
-cp -f "$ROOT_DIR/rdp-core-cpp/include/rdp_server_c.h" "$SERVER_DIR/Sources/RDPCoreCpp/c_include/rdp_server_c.h"
-cp -f "$ROOT_DIR/rdp-core-cpp/include/rdp_crypto.h" "$SERVER_DIR/Sources/RDPCoreCpp/rdp_crypto.h"
-cp -f "$ROOT_DIR/rdp-core-cpp/include/rdp_nla.h" "$SERVER_DIR/Sources/RDPCoreCpp/rdp_nla.h"
-cp -f "$ROOT_DIR/rdp-core-cpp/include/rdp_protocol.h" "$SERVER_DIR/Sources/RDPCoreCpp/rdp_protocol.h"
-cp -f "$ROOT_DIR/rdp-core-cpp/include/rdp_session.h" "$SERVER_DIR/Sources/RDPCoreCpp/rdp_session.h"
-cp -f "$ROOT_DIR/rdp-core-cpp/src/"*.cpp "$SERVER_DIR/Sources/RDPCoreCpp/"
+cp -f "$ROOT_DIR/src/common/proto/local_rdp_proto.h" "$SERVER_DIR/Sources/ObjCBridge/include/local_rdp_proto.h"
+cp -f "$ROOT_DIR/src/common/rdp/include/rdp_server_c.h" "$SERVER_DIR/Sources/RDPCoreCpp/c_include/rdp_server_c.h"
+cp -f "$ROOT_DIR/src/common/rdp/include/rdp_crypto.h" "$SERVER_DIR/Sources/RDPCoreCpp/rdp_crypto.h"
+cp -f "$ROOT_DIR/src/common/rdp/include/rdp_nla.h" "$SERVER_DIR/Sources/RDPCoreCpp/rdp_nla.h"
+cp -f "$ROOT_DIR/src/common/rdp/include/rdp_protocol.h" "$SERVER_DIR/Sources/RDPCoreCpp/rdp_protocol.h"
+cp -f "$ROOT_DIR/src/common/rdp/include/rdp_session.h" "$SERVER_DIR/Sources/RDPCoreCpp/rdp_session.h"
+cp -f "$ROOT_DIR/src/common/rdp/src/"*.cpp "$SERVER_DIR/Sources/RDPCoreCpp/"
 
 # Ensure TLS PKCS#12 server certificate exists for standard RDP (:3389)
 mkdir -p "$BUILD_DIR/certs"

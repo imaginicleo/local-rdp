@@ -1,14 +1,12 @@
 # Build outputs
 build/
 build-abc/
-client-windows/build/
-rdp-core-cpp/build/
-server-macos/.build/
-server-macos/Sources/RDPCoreCpp/
-server-macos/Sources/ObjCBridge/include/local_rdp_proto.h
-apps/windows-winui3/bin/
-apps/windows-winui3/obj/
-apps/macos-viewer/.build/
+src/apps/macos-host/.build/
+src/apps/macos-host/Sources/RDPCoreCpp/
+src/apps/macos-host/Sources/ObjCBridge/include/local_rdp_proto.h
+src/apps/macos-viewer/.build/
+src/apps/windows-winui3/bin/
+src/apps/windows-winui3/obj/
 
 # IDE & OS
 .vs/

@@ -28,21 +28,19 @@
 本仓库采用 **ABC（App → Base → Common）源码级静态分层 + 双向同构（Host / Viewer）+ 跨语言极简 C ABI** 架构：
 
 ```text
-apps/   (A 层)  ──▶  薄产品壳与 UI（WinUI 3 .NET / macOS SwiftUI / CLI 调试壳）
-  │                  只负责：界面、配置、托盘、权限引导、装配 Host/Viewer 角色
-  ▼                  跨语言唯一通道：base/capi 纯 C ABI
-base/   (B 层)  ──▶  领域引擎与各端平台实现（原生 C++23 / ObjC / Swift）
-  │                  • base/session   (HostSession / ViewerSession / 重连 / 流控)
-  │                  • base/input     (键位映射 / 中文 IME / 剪贴板逻辑)
-  │                  • base/engines/  (windows: DXGI DD / NVENC / NVDEC / D3D11 / WASAPI)
-  │                                   (macos: ScreenCaptureKit / VideoToolbox / Metal / CGVirtualDisplay)
-  │                  • base/capi      (导出 local_rdp_base.dll / 静态库，纯 C 头文件)
+src/apps/   (A 层)  ──▶  薄产品壳与 UI（WinUI 3 .NET / macOS Host & Viewer / CLI 壳）
+  │                      只负责：界面、配置、托盘、权限引导、装配 Host/Viewer 角色
+  ▼                      跨语言唯一通道：src/base/capi 纯 C ABI
+src/base/   (B 层)  ──▶  领域引擎与各端平台实现（原生 C++23 / ObjC / Swift）
+  │                      • src/base/session   (HostSession / ViewerSession / 重连 / 流控)
+  │                      • src/base/engines/  (windows: DXGI DD / NVENC / NVDEC / D3D11 / WASAPI)
+  │                      • src/base/capi      (导出 local_rdp_base.dll，纯 C 头文件)
   ▼
-common/ (C 层)  ──▶  100% 平台无关公共基建（零 UI、零重系统 SDK）
-                     • common/proto   (私有协议 v2 线缆定义与编解码)
-                     • common/rdp     (标准 RDP 协议引擎：NLA/CredSSP/MCS/RDPGFX/CLIPRDR/RDPSND)
-                     • common/pal     (极薄平台抽象：Socket / MonotonicClock / Log)
-                     • common/utils   (轻量控制面 EventBus / RingBuffer / Stats)
+src/common/ (C 层)  ──▶  100% 平台无关公共基建（零 UI、零重系统 SDK）
+                         • src/common/proto   (私有协议 v2 线缆定义与编解码)
+                         • src/common/rdp     (标准 RDP 协议引擎：NLA/CredSSP/MCS/RDPGFX/CLIPRDR/RDPSND)
+                         • src/common/pal     (极薄平台抽象：Socket / MonotonicClock / Log)
+                         • src/common/utils   (轻量控制面 EventBus / Stats)
 ```
 
 ### 强制依赖约束（编译期守门）

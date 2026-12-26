@@ -8,17 +8,15 @@ option(LRDP_BUILD_TESTS "Build unit tests" ON)
 option(LRDP_BUILD_WIN_BASE "Build Windows B-layer engines, C ABI DLL, and CLI host" ON)
 
 # C Layer: 100% platform-independent common + RDP core
-add_subdirectory(common)
-add_subdirectory(rdp-core-cpp)
+add_subdirectory(src/common)
+add_subdirectory(src/common/rdp)
 
-# B Layer: Session + Platform Engines + C ABI (enabled once base/CMakeLists.txt exists)
-if (EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/base/CMakeLists.txt")
-    add_subdirectory(base)
-endif()
+# B Layer: Session + Platform Engines + C ABI DLL
+add_subdirectory(src/base)
 
 # A Layer: Native C++ Apps (e.g. windows-host CLI)
-if (WIN32 AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/apps/windows-host/CMakeLists.txt")
-    add_subdirectory(apps/windows-host)
+if (WIN32 AND LRDP_BUILD_WIN_BASE)
+    add_subdirectory(src/apps/windows-host)
 endif()
 
 if (LRDP_BUILD_TESTS)

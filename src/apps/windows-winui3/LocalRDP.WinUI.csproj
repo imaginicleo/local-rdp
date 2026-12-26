@@ -23,7 +23,7 @@
 
   <!-- Automatically bundle our C++23 B-layer C ABI DLL -->
   <ItemGroup>
-    <None Include="..\..\build-abc\base\Release\local_rdp_base.dll" Condition="Exists('..\..\build-abc\base\Release\local_rdp_base.dll')">
+    <None Include="..\..\..\build-abc\src\base\Release\local_rdp_base.dll" Condition="Exists('..\..\..\build-abc\src\base\Release\local_rdp_base.dll')">
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
       <Link>local_rdp_base.dll</Link>
     </None>

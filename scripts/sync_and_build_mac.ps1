@@ -1,18 +1,16 @@
 param(
     [string]$Remote = "macmini",
-    [switch]$RestartServer,
-    [int]$Width = 2560,
-    [int]$Height = 1440,
-    [int]$Fps = 60,
-    [int]$Bitrate = 40000000
+    [switch]$RestartServer
 )
 
 $ErrorActionPreference = "Stop"
 $Root = Split-Path -Parent $PSScriptRoot
 
-Write-Host "Syncing proto, rdp-core-cpp, and server-macos to ${Remote}:~/code/local-rdp/ ..."
-scp -o BatchMode=yes -r "$Root\proto" "$Root\rdp-core-cpp" "$Root\server-macos" "${Remote}:~/code/local-rdp/"
-ssh -o BatchMode=yes $Remote "tr -d '\r' < ~/code/local-rdp/server-macos/build_app.sh > /tmp/build_app.sh && bash /tmp/build_app.sh"
+Write-Host "Syncing src/ to ${Remote}:~/code/local-rdp/ ..."
+ssh -o BatchMode=yes $Remote "mkdir -p ~/code/local-rdp/src/common ~/code/local-rdp/src/apps"
+scp -o BatchMode=yes -r "$Root\src\common" "${Remote}:~/code/local-rdp/src/"
+scp -o BatchMode=yes -r "$Root\src\apps\macos-host" "$Root\src\apps\macos-viewer" "${Remote}:~/code/local-rdp/src/apps/"
+ssh -o BatchMode=yes $Remote "tr -d '\r' < ~/code/local-rdp/src/apps/macos-host/build_app.sh > /tmp/build_app.sh && bash /tmp/build_app.sh"
 
 if ($RestartServer) {
     Write-Host "Restarting LocalRDPServer.app on $Remote ..."

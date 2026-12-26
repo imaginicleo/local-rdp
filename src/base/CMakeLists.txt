@@ -17,13 +17,12 @@ if (WIN32 AND LRDP_BUILD_WIN_BASE)
         engines/windows/win_mf_encoder.cpp
         engines/windows/win_audio_loopback.cpp
         engines/windows/win_input_injector.cpp
-        "${CMAKE_SOURCE_DIR}/client-windows/src/D3D11Renderer.cpp"
-        "${CMAKE_SOURCE_DIR}/client-windows/src/H264Decoder.cpp"
-        "${CMAKE_SOURCE_DIR}/client-windows/src/AudioPlayer.cpp"
+        engines/windows/D3D11Renderer.cpp
+        engines/windows/H264Decoder.cpp
+        engines/windows/AudioPlayer.cpp
     )
     target_include_directories(lrdp_engine_win PUBLIC
         "${CMAKE_CURRENT_SOURCE_DIR}/engines/windows"
-        "${CMAKE_SOURCE_DIR}/client-windows/src"
     )
     target_compile_definitions(lrdp_engine_win PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX UNICODE _UNICODE)
     target_link_libraries(lrdp_engine_win PUBLIC
