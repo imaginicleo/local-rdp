@@ -17,6 +17,9 @@ public:
     ~D3D11Renderer();
 
     bool initialize(HWND hwnd, uint32_t width, uint32_t height);
+    /// Zero-copy WinUI 3 SwapChainPanel attachment via CreateSwapChainForComposition + ISwapChainPanelNative.
+    bool initializeForComposition(void* swapChainPanelIUnknown, uint32_t width, uint32_t height, float scaleX = 1.0f, float scaleY = 1.0f);
+    void setCompositionScale(float scaleX, float scaleY);
     void shutdown();
 
     void resizeSwapChain(uint32_t width, uint32_t height);

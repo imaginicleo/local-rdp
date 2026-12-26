@@ -192,6 +192,98 @@ bool D3D11Renderer::initialize(HWND hwnd, uint32_t width, uint32_t height) {
     return true;
 }
 
+namespace {
+// WinUI 3 Microsoft.UI.Xaml.Controls.ISwapChainPanelNative IID
+struct __declspec(uuid("63AAD0B8-7C24-40FF-85A8-640D944CC325"))
+IWinUI3SwapChainPanelNative : public IUnknown {
+    virtual HRESULT STDMETHODCALLTYPE SetSwapChain(IDXGISwapChain* swapChain) = 0;
+};
+} // namespace
+
+bool D3D11Renderer::initializeForComposition(void* swapChainPanelIUnknown, uint32_t width, uint32_t height, float scaleX, float scaleY) {
+    std::lock_guard<std::mutex> lk(mutex_);
+    if (!swapChainPanelIUnknown) return false;
+    hwnd_ = nullptr;
+    swapW_ = std::max(64u, width);
+    swapH_ = std::max(64u, height);
+    allowTearing_ = false; // Composition swapchains are DWM-composed
+
+    D3D_FEATURE_LEVEL levels[] = { D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0 };
+    D3D_FEATURE_LEVEL chosen{};
+    UINT flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT;
+
+    HRESULT hr = D3D11CreateDevice(
+        nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, flags,
+        levels, static_cast<UINT>(std::size(levels)), D3D11_SDK_VERSION,
+        &device_, &chosen, &context_
+    );
+    if (FAILED(hr)) return false;
+
+    ComPtr<ID3D10Multithread> mt;
+    if (SUCCEEDED(device_.As(&mt)) && mt) mt->SetMultithreadProtected(TRUE);
+
+    hr = MFCreateDXGIDeviceManager(&resetToken_, &dxgiManager_);
+    if (SUCCEEDED(hr) && dxgiManager_) dxgiManager_->ResetDevice(device_.Get(), resetToken_);
+
+    ComPtr<IDXGIDevice> dxgiDev;
+    ComPtr<IDXGIAdapter> adapter;
+    ComPtr<IDXGIFactory2> factory;
+    if (FAILED(device_.As(&dxgiDev)) || FAILED(dxgiDev->GetAdapter(&adapter)) ||
+        FAILED(adapter->GetParent(IID_PPV_ARGS(&factory)))) {
+        return false;
+    }
+
+    DXGI_SWAP_CHAIN_DESC1 scDesc{};
+    scDesc.Width = swapW_;
+    scDesc.Height = swapH_;
+    scDesc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    scDesc.SampleDesc.Count = 1;
+    scDesc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+    scDesc.BufferCount = 2;
+    scDesc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+    scDesc.Scaling = DXGI_SCALING_STRETCH;
+    scDesc.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
+
+    hr = factory->CreateSwapChainForComposition(device_.Get(), &scDesc, nullptr, &swapChain_);
+    if (FAILED(hr)) return false;
+
+    // Apply inverse DPI composition scale so 1 physical swapchain pixel == 1 physical monitor pixel!
+    ComPtr<IDXGISwapChain2> sc2;
+    if (SUCCEEDED(swapChain_.As(&sc2)) && sc2) {
+        DXGI_MATRIX_3X2_F mat{};
+        mat._11 = 1.0f / std::max(0.1f, scaleX);
+        mat._22 = 1.0f / std::max(0.1f, scaleY);
+        sc2->SetMatrixTransform(&mat);
+    }
+
+    ComPtr<IWinUI3SwapChainPanelNative> nativePanel;
+    IUnknown* unk = static_cast<IUnknown*>(swapChainPanelIUnknown);
+    hr = unk->QueryInterface(__uuidof(IWinUI3SwapChainPanelNative), reinterpret_cast<void**>(nativePanel.GetAddressOf()));
+    if (FAILED(hr) || !nativePanel) return false;
+    hr = nativePanel->SetSwapChain(swapChain_.Get());
+    if (FAILED(hr)) return false;
+
+    if (!createRenderTarget() || !createShaders()) return false;
+
+    vpX_ = 0.0f;
+    vpY_ = 0.0f;
+    vpW_ = static_cast<float>(swapW_);
+    vpH_ = static_cast<float>(swapH_);
+    return true;
+}
+
+void D3D11Renderer::setCompositionScale(float scaleX, float scaleY) {
+    std::lock_guard<std::mutex> lk(mutex_);
+    if (!swapChain_) return;
+    ComPtr<IDXGISwapChain2> sc2;
+    if (SUCCEEDED(swapChain_.As(&sc2)) && sc2) {
+        DXGI_MATRIX_3X2_F mat{};
+        mat._11 = 1.0f / std::max(0.1f, scaleX);
+        mat._22 = 1.0f / std::max(0.1f, scaleY);
+        sc2->SetMatrixTransform(&mat);
+    }
+}
+
 bool D3D11Renderer::createRenderTarget() {
     rtv_.Reset();
     ComPtr<ID3D11Texture2D> backBuffer;
