@@ -6,6 +6,7 @@ final class InputInjector {
     private let lock = NSLock()
     private var displayID: CGDirectDisplayID
     private var swapCtrlCmd: Bool
+    private var swapWinAlt: Bool
     private var autoShortcutMapping: Bool
     private var scrollPixelsPerNotch: Double
 
@@ -43,9 +44,10 @@ final class InputInjector {
         0x1D, // 0
     ]
 
-    init(displayID: CGDirectDisplayID, swapCtrlCmd: Bool, autoShortcutMapping: Bool = true, scrollPixelsPerNotch: Double = 96.0) {
+    init(displayID: CGDirectDisplayID, swapCtrlCmd: Bool, swapWinAlt: Bool = true, autoShortcutMapping: Bool = true, scrollPixelsPerNotch: Double = 96.0) {
         self.displayID = displayID
         self.swapCtrlCmd = swapCtrlCmd
+        self.swapWinAlt = swapWinAlt
         self.autoShortcutMapping = autoShortcutMapping
         self.scrollPixelsPerNotch = scrollPixelsPerNotch
         self.eventSource = CGEventSource(stateID: .hidSystemState)
@@ -166,8 +168,9 @@ final class InputInjector {
 
         lock.lock()
         let swap = swapCtrlCmd
+        let winAlt = swapWinAlt
         let smartMap = autoShortcutMapping
-        guard let keyCode = KeyCodeMap.macKeyCode(scanCode: scanCode, vkCode: vkCode, extended: isExtended, swapCtrlCmd: swap) else {
+        guard let keyCode = KeyCodeMap.macKeyCode(scanCode: scanCode, vkCode: vkCode, extended: isExtended, swapCtrlCmd: swap, swapWinAlt: winAlt) else {
             lock.unlock()
             return
         }
@@ -182,8 +185,8 @@ final class InputInjector {
         activeFlags = newFlags
         var postFlags = activeFlags
 
-        // Smart Windows-to-macOS shortcut translation (Ctrl+C/V/X/A/Z/S/F/W... -> Cmd+...), preserving Ctrl+Space for Chinese IME!
-        if smartMap && !swap && postFlags.contains(.maskControl) && !postFlags.contains(.maskCommand) &&
+        // Smart Windows-to-macOS shortcut translation (Ctrl+C/V/... -> Cmd+...) only when NOT in native Mac physical layout
+        if smartMap && !swap && !winAlt && postFlags.contains(.maskControl) && !postFlags.contains(.maskCommand) &&
             InputInjector.smartShortcutKeys.contains(keyCode) {
             postFlags.remove(.maskControl)
             postFlags.insert(.maskCommand)

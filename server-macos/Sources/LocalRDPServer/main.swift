@@ -37,6 +37,7 @@ final class LocalRDPController: NSObject, NetworkServerDelegate, RDPTlsServerDel
         self.injector = InputInjector(
             displayID: CGMainDisplayID(),
             swapCtrlCmd: config.swapCtrlCmd,
+            swapWinAlt: config.isSwapWinAltEnabled,
             autoShortcutMapping: config.autoShortcutMapping,
             scrollPixelsPerNotch: config.effectiveScrollPixelsPerNotch
         )

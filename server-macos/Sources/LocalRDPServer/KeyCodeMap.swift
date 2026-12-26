@@ -121,7 +121,7 @@ enum KeyCodeMap {
         0x5D: 0x6E, // Menu / Context
     ]
 
-    static func macKeyCode(scanCode: UInt16, vkCode: UInt16, extended: Bool, swapCtrlCmd: Bool) -> CGKeyCode? {
+    static func macKeyCode(scanCode: UInt16, vkCode: UInt16, extended: Bool, swapCtrlCmd: Bool, swapWinAlt: Bool = false) -> CGKeyCode? {
         var code: CGKeyCode?
         if extended {
             code = extendedScanMap[scanCode]
@@ -143,6 +143,16 @@ enum KeyCodeMap {
             }
         }
         guard var resolved = code else { return nil }
+        if swapWinAlt {
+            // Physical macOS order on Windows keyboard: [Ctrl][Win][Alt] -> [Control][Option][Command]
+            switch resolved {
+            case kVK_Command:      resolved = kVK_Option
+            case kVK_Option:       resolved = kVK_Command
+            case kVK_RightCommand: resolved = kVK_RightOption
+            case kVK_RightOption:  resolved = kVK_RightCommand
+            default: break
+            }
+        }
         if swapCtrlCmd {
             switch resolved {
             case kVK_Control: resolved = kVK_Command

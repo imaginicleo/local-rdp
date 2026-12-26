@@ -20,7 +20,10 @@ struct ServerConfig: Codable {
     var forceVirtual: Bool = false
     var autoShortcutMapping: Bool = true
     var swapCtrlCmd: Bool = false
+    var swapWinAlt: Bool? = true           // Physical Mac layout on Win keyboard: Ctrl->Control, Win->Option, Alt->Command
     var enableAudio: Bool = true
+
+    var isSwapWinAltEnabled: Bool { swapWinAlt ?? true }
     var hideRdpClientCursor: Bool = false
     var enableHiDPI: Bool? = true          // Pseudo-Retina HiDPI supersampling for 2K/4K virtual displays
     var hidpiScalePercent: UInt32? = 125   // Default 125% (2K -> 2048x1152 HiDPI, 4K -> 3072x1728 or client DPI)
