@@ -47,6 +47,8 @@ final class VideoEncoder {
     private var bitrate: Int32 = 40_000_000
     private var activeCodec: EncoderCodec = .h264
     private var forceNextKeyframe: Bool = true
+    private var inFlightCount: Int = 0
+    private let maxInFlightEncodes: Int = 2
     private let onFrame: (EncodedFrame) -> Void
 
     init(onFrame: @escaping (EncodedFrame) -> Void) {
@@ -87,6 +89,9 @@ final class VideoEncoder {
         if let old = existing {
             VTCompressionSessionInvalidate(old)
         }
+        lock.lock()
+        inFlightCount = 0
+        lock.unlock()
 
         // ALWAYS prefer EnableLowLatencyRateControl=true: without it, Apple M4 VideoToolbox adds ~100ms lookahead delay!
         if let s = createSession(width: w, height: h, fps: f, bitrate: b, codec: codec, lowLatencySpec: true) {
@@ -105,14 +110,18 @@ final class VideoEncoder {
     }
 
     private func createSession(width: Int32, height: Int32, fps: Int32, bitrate: Int32, codec: EncoderCodec, lowLatencySpec: Bool) -> VTCompressionSession? {
-        var spec: [CFString: Any] = [:]
+        var spec: [CFString: Any] = [
+            kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder: kCFBooleanTrue!
+        ]
         if lowLatencySpec {
             spec[kVTVideoEncoderSpecification_EnableLowLatencyRateControl] = kCFBooleanTrue
         }
 
         let callback: VTCompressionOutputCallback = { refcon, _, status, _, sampleBuffer in
-            guard status == noErr, let sampleBuffer = sampleBuffer, let refcon = refcon else { return }
+            guard let refcon = refcon else { return }
             let encoder = Unmanaged<VideoEncoder>.fromOpaque(refcon).takeUnretainedValue()
+            encoder.decrementInFlight()
+            guard status == noErr, let sampleBuffer = sampleBuffer else { return }
             encoder.handleEncodedSample(sampleBuffer)
         }
 
@@ -173,9 +182,20 @@ final class VideoEncoder {
         lock.unlock()
     }
 
+    private func decrementInFlight() {
+        lock.lock()
+        if inFlightCount > 0 { inFlightCount -= 1 }
+        lock.unlock()
+    }
+
     func encode(pixelBuffer: CVPixelBuffer, captureTimeUs: UInt64, forceKeyFrame: Bool = false) {
         lock.lock()
         guard let s = session else { lock.unlock(); return }
+        if !forceKeyFrame && inFlightCount >= maxInFlightEncodes {
+            lock.unlock()
+            return // Prevent VideoToolbox internal queue from backing up to 5-6 frames (~105ms latency!)
+        }
+        inFlightCount += 1
         let shouldForce = forceKeyFrame || forceNextKeyframe
         if shouldForce { forceNextKeyframe = false }
         let curFps = fps
@@ -188,9 +208,12 @@ final class VideoEncoder {
             frameProps = [kVTEncodeFrameOptionKey_ForceKeyFrame: kCFBooleanTrue] as CFDictionary
         }
         var infoFlags = VTEncodeInfoFlags()
-        _ = VTCompressionSessionEncodeFrame(s, imageBuffer: pixelBuffer, presentationTimeStamp: pts,
-                                            duration: duration, frameProperties: frameProps,
-                                            sourceFrameRefcon: nil, infoFlagsOut: &infoFlags)
+        let st = VTCompressionSessionEncodeFrame(s, imageBuffer: pixelBuffer, presentationTimeStamp: pts,
+                                                 duration: duration, frameProperties: frameProps,
+                                                 sourceFrameRefcon: nil, infoFlagsOut: &infoFlags)
+        if st != noErr {
+            decrementInFlight()
+        }
     }
 
     func invalidate() {

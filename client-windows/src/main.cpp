@@ -30,6 +30,7 @@ struct ClientConfig {
     bool useVirtual = true;
     bool enableAudio = true;
     bool startFullscreen = false;
+    bool autoReconnect = true;
     bool swapCtrlCmd = false;
     double benchmarkSec = 0.0;
     std::string dumpFramePath;
@@ -64,6 +65,8 @@ struct AppState {
     std::atomic<uint64_t> lastDecUs{0};
     std::atomic<bool> frameDumped{false};
     std::atomic<bool> running{true};
+    std::atomic<bool> needReconnect{false};
+    std::atomic<uint32_t> reconnectAttempts{0};
 
     bool fullscreen = false;
     bool keyGrabEnabled = true; // In fullscreen, capture Win & Alt+Tab -> Mac (escape via F11 / Ctrl+Alt+F / Ctrl+Alt+K / TopBar)
@@ -453,6 +456,26 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         return 0;
     }
 
+    case WM_KILLFOCUS: {
+        // Release all modifier keys on Mac whenever Windows window loses focus (prevents stuck Option/Alt -> garbled chars!)
+        if (gApp->net.isConnected()) {
+            static const struct { uint16_t scan; uint16_t vk; uint32_t ext; } kMods[] = {
+                { 0x2A, VK_LSHIFT,   0 },
+                { 0x36, VK_RSHIFT,   LRDP_KEY_FLAG_EXTENDED },
+                { 0x1D, VK_LCONTROL, 0 },
+                { 0x1D, VK_RCONTROL, LRDP_KEY_FLAG_EXTENDED },
+                { 0x38, VK_LMENU,    0 },
+                { 0x38, VK_RMENU,    LRDP_KEY_FLAG_EXTENDED },
+                { 0x5B, VK_LWIN,     LRDP_KEY_FLAG_EXTENDED },
+                { 0x5C, VK_RWIN,     LRDP_KEY_FLAG_EXTENDED },
+            };
+            for (const auto& m : kMods) {
+                gApp->net.sendKeyEvent(m.scan, m.vk, m.ext); // down=0 -> key up
+            }
+        }
+        return 0;
+    }
+
     case WM_CLIPBOARDUPDATE:
         pushLocalClipboardToServer(hwnd);
         return 0;
@@ -486,6 +509,7 @@ ClientConfig parseArgs(int argc, char** argv) {
         else if (a == "--virtual") c.useVirtual = true;
         else if (a == "--no-audio") c.enableAudio = false;
         else if (a == "--fullscreen") c.startFullscreen = true;
+        else if (a == "--no-reconnect") c.autoReconnect = false;
         else if (a == "--swap-ctrl-cmd") c.swapCtrlCmd = true;
         else if (a == "--benchmark" && i + 1 < argc) c.benchmarkSec = atof(argv[++i]);
         else if (a == "--dump-frame" && i + 1 < argc) c.dumpFramePath = argv[++i];
@@ -591,106 +615,121 @@ int main(int argc, char** argv) {
         toggleFullscreen(app.hwnd);
     }
 
-    NetCallbacks cbs;
-    cbs.onServerHello = [&](const LrdpServerHello& hello) {
-        LrdpCodec srvCodec = static_cast<LrdpCodec>(hello.codec ? hello.codec : static_cast<uint32_t>(LRDP_CODEC_H264));
-        printf("[Client] ServerHello: pixel=%ux%u logical=%ux%u @ %ufps codec=%u virtual=%u\n",
-               hello.width, hello.height, hello.logicalWidth, hello.logicalHeight,
-               hello.fps, hello.codec, hello.flags & 1);
-        std::lock_guard<std::mutex> lk(app.decodeMutex);
-        app.streamW = hello.width;
-        app.streamH = hello.height;
-        app.logicalW = hello.logicalWidth;
-        app.logicalH = hello.logicalHeight;
-        app.activeFps = hello.fps ? hello.fps : reqFps;
-        app.activeCodec = srvCodec;
-        app.serverIsVirtual = (hello.flags & 1) != 0;
-        app.decoder.initialize(app.renderer.dxgiDeviceManager(), hello.width, hello.height, app.activeFps, srvCodec);
-    };
+    auto makeCallbacks = [&]() -> NetCallbacks {
+        NetCallbacks cbs;
+        cbs.onServerHello = [&](const LrdpServerHello& hello) {
+            LrdpCodec srvCodec = static_cast<LrdpCodec>(hello.codec ? hello.codec : static_cast<uint32_t>(LRDP_CODEC_H264));
+            printf("[Client] ServerHello: pixel=%ux%u logical=%ux%u @ %ufps codec=%u virtual=%u\n",
+                   hello.width, hello.height, hello.logicalWidth, hello.logicalHeight,
+                   hello.fps, hello.codec, hello.flags & 1);
+            std::lock_guard<std::mutex> lk(app.decodeMutex);
+            app.streamW = hello.width;
+            app.streamH = hello.height;
+            app.logicalW = hello.logicalWidth;
+            app.logicalH = hello.logicalHeight;
+            app.activeFps = hello.fps ? hello.fps : reqFps;
+            app.activeCodec = srvCodec;
+            app.serverIsVirtual = (hello.flags & 1) != 0;
+            app.decoder.initialize(app.renderer.dxgiDeviceManager(), hello.width, hello.height, app.activeFps, srvCodec);
+        };
 
-    cbs.onVideoFrame = [&](const LrdpVideoFrameMeta& meta, const uint8_t* data, size_t size) {
-        app.totalFrames.fetch_add(1);
-        app.statBytes.fetch_add(size);
-        app.lastEncUs.store(meta.encodeTimeUs);
+        cbs.onVideoFrame = [&](const LrdpVideoFrameMeta& meta, const uint8_t* data, size_t size) {
+            app.totalFrames.fetch_add(1);
+            app.statBytes.fetch_add(size);
+            app.lastEncUs.store(meta.encodeTimeUs);
 
-        std::lock_guard<std::mutex> lk(app.decodeMutex);
-        LrdpCodec frameCodec = (meta.flags & LRDP_FRAME_FLAG_10BIT) ? LRDP_CODEC_HEVC_10BIT
-                             : ((meta.flags & LRDP_FRAME_FLAG_HEVC) ? LRDP_CODEC_HEVC : LRDP_CODEC_H264);
-        if (meta.width != app.streamW || meta.height != app.streamH || frameCodec != app.activeCodec) {
-            app.streamW = meta.width;
-            app.streamH = meta.height;
-            app.activeCodec = frameCodec;
-            app.decoder.initialize(app.renderer.dxgiDeviceManager(), meta.width, meta.height, app.activeFps, frameCodec);
-        }
-
-        uint64_t t0 = monotonicTimeUs();
-        bool isKey = (meta.flags & LRDP_FRAME_FLAG_KEYFRAME) != 0;
-        app.decoder.decode(data, size, meta.captureTimeUs, isKey, [&](const DecodedFrame& df) {
-            uint64_t decUs = monotonicTimeUs() - t0;
-            app.lastDecUs.store(decUs);
-            app.decodedFrames.fetch_add(1);
-            app.statFrames.fetch_add(1);
-            app.renderer.renderFrame(df);
-
-            if (!app.cfg.dumpFramePath.empty() && !app.frameDumped.load() && app.decodedFrames.load() >= 2) {
-                if (app.renderer.captureBackbufferToBmp(app.cfg.dumpFramePath)) {
-                    app.frameDumped.store(true);
-                    printf("[Client] Dumped verified rendered frame -> %s\n", app.cfg.dumpFramePath.c_str());
-                }
+            std::lock_guard<std::mutex> lk(app.decodeMutex);
+            LrdpCodec frameCodec = (meta.flags & LRDP_FRAME_FLAG_10BIT) ? LRDP_CODEC_HEVC_10BIT
+                                 : ((meta.flags & LRDP_FRAME_FLAG_HEVC) ? LRDP_CODEC_HEVC : LRDP_CODEC_H264);
+            if (meta.width != app.streamW || meta.height != app.streamH || frameCodec != app.activeCodec) {
+                app.streamW = meta.width;
+                app.streamH = meta.height;
+                app.activeCodec = frameCodec;
+                app.decoder.initialize(app.renderer.dxgiDeviceManager(), meta.width, meta.height, app.activeFps, frameCodec);
             }
-        });
+
+            uint64_t t0 = monotonicTimeUs();
+            bool isKey = (meta.flags & LRDP_FRAME_FLAG_KEYFRAME) != 0;
+            app.decoder.decode(data, size, meta.captureTimeUs, isKey, [&](const DecodedFrame& df) {
+                uint64_t decUs = monotonicTimeUs() - t0;
+                app.lastDecUs.store(decUs);
+                app.decodedFrames.fetch_add(1);
+                app.statFrames.fetch_add(1);
+                app.renderer.renderFrame(df);
+
+                if (!app.cfg.dumpFramePath.empty() && !app.frameDumped.load() && app.decodedFrames.load() >= 2) {
+                    if (app.renderer.captureBackbufferToBmp(app.cfg.dumpFramePath)) {
+                        app.frameDumped.store(true);
+                        printf("[Client] Dumped verified rendered frame -> %s\n", app.cfg.dumpFramePath.c_str());
+                    }
+                }
+            });
+        };
+
+        cbs.onAudioPcm = [&](const LrdpAudioMeta&, const uint8_t* pcm, size_t bytes) {
+            if (app.audio.isReady()) {
+                app.audio.pushPcm(pcm, bytes);
+            }
+        };
+
+        cbs.onPong = [&](const LrdpPingPong& pp) {
+            uint64_t now = monotonicTimeUs();
+            if (now >= pp.clientTimeUs) {
+                app.lastRttUs.store(now - pp.clientTimeUs);
+            }
+        };
+
+        cbs.onClipboardText = [&](const std::string& text) {
+            applyRemoteClipboard(app.hwnd, text);
+        };
+
+        cbs.onDisconnected = [&]() {
+            printf("[Client] Disconnected from server\n");
+            if (app.cfg.benchmarkSec > 0.0 || !app.cfg.autoReconnect) {
+                app.running.store(false);
+                PostMessageW(app.hwnd, WM_CLOSE, 0, 0);
+            } else {
+                app.needReconnect.store(true);
+            }
+        };
+        return cbs;
     };
 
-    cbs.onAudioPcm = [&](const LrdpAudioMeta&, const uint8_t* pcm, size_t bytes) {
-        if (app.audio.isReady()) {
-            app.audio.pushPcm(pcm, bytes);
+    auto connectAndHandshake = [&](uint32_t w, uint32_t h, uint32_t fps, uint32_t scale) -> bool {
+        if (!app.net.connectTo(app.cfg.host, app.cfg.port, makeCallbacks())) {
+            return false;
         }
-    };
-
-    cbs.onPong = [&](const LrdpPingPong& pp) {
-        uint64_t now = monotonicTimeUs();
-        if (now >= pp.clientTimeUs) {
-            app.lastRttUs.store(now - pp.clientTimeUs);
-        }
-    };
-
-    cbs.onClipboardText = [&](const std::string& text) {
-        applyRemoteClipboard(app.hwnd, text);
-    };
-
-    cbs.onDisconnected = [&]() {
-        printf("[Client] Disconnected from server\n");
-        if (app.cfg.benchmarkSec > 0.0) {
-            app.running.store(false);
-        }
+        LrdpClientHello hello{};
+        hello.desiredWidth = w;
+        hello.desiredHeight = h;
+        hello.desiredFps = fps;
+        hello.desiredBitrate = app.cfg.desiredBitrate;
+        hello.codec = static_cast<uint32_t>(app.cfg.codec);
+        hello.scaleFactor = scale;
+        uint32_t helloFlags = (app.cfg.useVirtual ? LRDP_HELLO_FLAG_USE_VIRTUAL_DISPLAY : 0) |
+                              (app.cfg.swapCtrlCmd ? LRDP_HELLO_FLAG_SWAP_CTRL_CMD : 0) |
+                              (app.cfg.enableAudio ? LRDP_HELLO_FLAG_ENABLE_AUDIO : 0) |
+                              LRDP_HELLO_FLAG_AUTO_SHORTCUTS |
+                              (app.localCursorMode ? LRDP_HELLO_FLAG_LOCAL_CURSOR : 0);
+        app.net.sendClientHello(hello, helloFlags);
+        app.net.sendPing();
+        app.needReconnect.store(false);
+        app.reconnectAttempts.store(0);
+        return true;
     };
 
     printf("[Client] Connecting to %s:%u (requesting %ux%u @ %uHz, scale=%u%%, codec=%u, %uMbps) ...\n",
            app.cfg.host.c_str(), app.cfg.port, reqW, reqH, reqFps, reqScale,
            static_cast<uint32_t>(app.cfg.codec), app.cfg.desiredBitrate / 1000000U);
-    if (!app.net.connectTo(app.cfg.host, app.cfg.port, std::move(cbs))) {
+    if (!connectAndHandshake(reqW, reqH, reqFps, reqScale)) {
         fprintf(stderr, "[Client] Failed to connect to %s:%u\n", app.cfg.host.c_str(), app.cfg.port);
         return 2;
     }
 
-    LrdpClientHello hello{};
-    hello.desiredWidth = reqW;
-    hello.desiredHeight = reqH;
-    hello.desiredFps = reqFps;
-    hello.desiredBitrate = app.cfg.desiredBitrate;
-    hello.codec = static_cast<uint32_t>(app.cfg.codec);
-    hello.scaleFactor = reqScale;
-    uint32_t helloFlags = (app.cfg.useVirtual ? LRDP_HELLO_FLAG_USE_VIRTUAL_DISPLAY : 0) |
-                          (app.cfg.swapCtrlCmd ? LRDP_HELLO_FLAG_SWAP_CTRL_CMD : 0) |
-                          (app.cfg.enableAudio ? LRDP_HELLO_FLAG_ENABLE_AUDIO : 0) |
-                          LRDP_HELLO_FLAG_AUTO_SHORTCUTS |
-                          (app.localCursorMode ? LRDP_HELLO_FLAG_LOCAL_CURSOR : 0);
-    app.net.sendClientHello(hello, helloFlags);
-    app.net.sendPing();
-
     uint64_t startUs = monotonicTimeUs();
     uint64_t lastHudUs = startUs;
     uint64_t lastPingUs = startUs;
+    uint64_t lastReconnectUs = 0;
     bool inputTested = false;
 
     MSG msg{};
@@ -705,7 +744,25 @@ int main(int argc, char** argv) {
         }
 
         uint64_t now = monotonicTimeUs();
-        if (now - lastPingUs >= 1000000ULL) {
+        if (app.needReconnect.load() && (now - lastReconnectUs >= 1500000ULL)) {
+            lastReconnectUs = now;
+            uint32_t attempt = app.reconnectAttempts.fetch_add(1) + 1;
+            wchar_t reconTitle[160];
+            swprintf_s(reconTitle, L"LocalRDP v2 [%hs] Reconnecting (#%u)...", app.cfg.host.c_str(), attempt);
+            SetWindowTextW(app.hwnd, reconTitle);
+            app.topBar.forceShow();
+            app.topBar.tick(reconTitle, app.currentScalePct, app.keyGrabEnabled, app.localCursorMode);
+
+            uint32_t rw = app.streamW ? app.streamW : reqW;
+            uint32_t rh = app.streamH ? app.streamH : reqH;
+            uint32_t rfps = app.activeFps ? app.activeFps : reqFps;
+            printf("[Client] Auto-reconnecting to %s:%u (attempt #%u) ...\n", app.cfg.host.c_str(), app.cfg.port, attempt);
+            if (connectAndHandshake(rw, rh, rfps, app.currentScalePct)) {
+                printf("[Client] Reconnected successfully!\n");
+            }
+        }
+
+        if (app.net.isConnected() && now - lastPingUs >= 1000000ULL) {
             app.net.sendPing();
             lastPingUs = now;
         }
